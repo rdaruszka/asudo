@@ -1,0 +1,159 @@
+import json
+import os
+import stat
+import sys
+import tempfile
+import unittest
+
+from asudo.prompt_auth import NativePromptAuthorizer
+from asudo.scope import CallerScope, PeerCreds, ScopeKey
+
+
+def _make_script(tmpdir: str, name: str, body: str) -> str:
+    path = os.path.join(tmpdir, name)
+    with open(path, "w", encoding="utf-8") as f:
+        f.write(f"#!{sys.executable}\n{body}\n")
+    os.chmod(path, stat.S_IRWXU)
+    return path
+
+
+class _DummyFallback:
+    def __init__(self, allow: bool = False) -> None:
+        self.allow = allow
+        self.called = 0
+
+    def authorize(self, scope, command_display, cwd, reason, cancellation_id=None) -> bool:
+        self.called += 1
+        return self.allow
+
+    def cancel(self, cancellation_id: str) -> None:
+        pass
+
+
+class TestNativePromptAuthorizer(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.scope = CallerScope(
+            creds=PeerCreds(pid=os.getpid(), uid=os.getuid(), gid=os.getgid()),
+            caller_starttime=123,
+            username="alice",
+            key=ScopeKey(os.getuid(), 100, 123, "thread-1"),
+            label="Demo Thread",
+            harness="claude",
+        )
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def test_non_admin_is_rejected_immediately(self) -> None:
+        fb = _DummyFallback(allow=True)
+        auth = NativePromptAuthorizer(
+            prompt_bin="/nonexistent",
+            fallback=fb,
+            admin_check=lambda u, uid: False,
+        )
+        self.assertFalse(auth.authorize(self.scope, "id", "/tmp", "test"))
+        self.assertEqual(fb.called, 0)
+
+    def test_falls_back_to_polkit_when_no_wayland_env(self) -> None:
+        fb = _DummyFallback(allow=True)
+        auth = NativePromptAuthorizer(
+            prompt_bin="/nonexistent",
+            fallback=fb,
+            admin_check=lambda u, uid: True,
+            env_finder=lambda uid, pid: None,
+        )
+        self.assertTrue(auth.authorize(self.scope, "id", "/tmp", "test"))
+        self.assertEqual(fb.called, 1)
+
+    def test_password_retry_then_success(self) -> None:
+        prompt_script = _make_script(
+            self.tmpdir.name,
+            "fake_prompt.py",
+            """
+import json, sys
+init = json.loads(sys.stdin.readline())
+assert init["thread"] == "Demo Thread"
+assert init["command"] == "systemctl restart demo"
+assert init["reason"] == "Apply config"
+sys.stdout.write(json.dumps({"type": "password", "value": "wrong"}) + "\\n")
+sys.stdout.flush()
+st1 = json.loads(sys.stdin.readline())
+assert st1 == {"type": "status", "state": "pw_failed"}
+sys.stdout.write(json.dumps({"type": "password", "value": "correct"}) + "\\n")
+sys.stdout.flush()
+st2 = json.loads(sys.stdin.readline())
+assert st2 == {"type": "status", "state": "matched"}
+""",
+        )
+        auth = NativePromptAuthorizer(
+            prompt_bin=prompt_script,
+            fprintd_verify_bin=None,
+            fallback=_DummyFallback(),
+            admin_check=lambda u, uid: True,
+            password_verifier=lambda u, pw: u == "alice" and pw == "correct",
+            env_finder=lambda uid, pid: {"PATH": os.environ.get("PATH", "/usr/bin")},
+            fprint_checker=lambda u: False,
+        )
+        self.assertTrue(auth.authorize(self.scope, "systemctl restart demo", "/tmp", "Apply config"))
+
+    def test_fingerprint_match_closes_prompt(self) -> None:
+        prompt_script = _make_script(
+            self.tmpdir.name,
+            "fake_prompt_fp.py",
+            """
+import json, sys
+_ = json.loads(sys.stdin.readline())
+st1 = json.loads(sys.stdin.readline())
+assert st1 == {"type": "status", "state": "retry"}
+st2 = json.loads(sys.stdin.readline())
+assert st2 == {"type": "status", "state": "matched"}
+""",
+        )
+        fprint_script = _make_script(
+            self.tmpdir.name,
+            "fake_fprint.py",
+            """
+import sys, time
+print("Verify result: verify-retry-scan (not done)", flush=True)
+time.sleep(0.05)
+print("Verify result: verify-match (done)", flush=True)
+sys.exit(0)
+""",
+        )
+        auth = NativePromptAuthorizer(
+            prompt_bin=prompt_script,
+            fprintd_verify_bin=fprint_script,
+            fallback=_DummyFallback(),
+            admin_check=lambda u, uid: True,
+            password_verifier=lambda u, pw: False,
+            env_finder=lambda uid, pid: {"PATH": os.environ.get("PATH", "/usr/bin")},
+            fprint_checker=lambda u: True,
+        )
+        self.assertTrue(auth.authorize(self.scope, "id", "/tmp", "Check uid"))
+
+    def test_cancel_denies_authorization(self) -> None:
+        prompt_script = _make_script(
+            self.tmpdir.name,
+            "fake_prompt_cancel.py",
+            """
+import json, sys
+_ = json.loads(sys.stdin.readline())
+sys.stdout.write(json.dumps({"type": "cancel"}) + "\\n")
+sys.stdout.flush()
+""",
+        )
+        auth = NativePromptAuthorizer(
+            prompt_bin=prompt_script,
+            fprintd_verify_bin=None,
+            fallback=_DummyFallback(),
+            admin_check=lambda u, uid: True,
+            password_verifier=lambda u, pw: False,
+            env_finder=lambda uid, pid: {"PATH": os.environ.get("PATH", "/usr/bin")},
+            fprint_checker=lambda u: False,
+        )
+        self.assertFalse(auth.authorize(self.scope, "id", "/tmp", "Check uid"))
+
+
+if __name__ == "__main__":
+    unittest.main()

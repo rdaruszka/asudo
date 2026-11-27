@@ -14,6 +14,7 @@ rm -f /etc/systemd/system/asudo.service
 rm -f /usr/share/polkit-1/actions/local.asudo.policy
 rm -f /usr/local/bin/asudo
 rm -f /usr/local/libexec/asudo-daemon
+rm -f /usr/local/libexec/asudo-prompt
 rm -rf /usr/local/lib/asudo
 
 systemctl daemon-reload

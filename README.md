@@ -6,10 +6,12 @@ Polkit-backed privilege elevation broker for coding agents on Linux.
 to run commands as `root` without passing passwords through chat tools or
 altering your regular terminal `sudo`:
 
-- **Native Polkit prompt + fingerprint auth:** delegates interactive approval
-  to Polkit (so your existing Polkit agent and `pam_fprintd` / password setup
-  work out of the box) and displays the agent label, working directory, reason,
-  and exact command.
+- **Native Wayland HUD + fingerprint/password auth:** shows a compact
+  top-center Wayland layer-shell overlay (`asudo-prompt`, Qt6 + LayerShellQt)
+  following your system palette with the top-level T3 thread title, distinct
+  command block, reason, and an inline password field + fingerprint indicator.
+  `asudo-daemon` verifies fingerprint (`fprintd`) and password (`PAM`)
+  concurrently, with automatic Polkit fallback when headless.
 - **Per-agent grace period:** after approval, follow-up commands from the same
   agent scope reuse a sliding 5-minute lease (15-minute hard cap) without
   re-prompting. Other agents running in parallel stay isolated.

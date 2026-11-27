@@ -25,6 +25,7 @@ from . import (
 from .leases import LeaseStore
 from .notify import DesktopNotifier, Notifier
 from .polkit_auth import Authorizer, PolkitAuthorizer
+from .prompt_auth import NativePromptAuthorizer
 from .protocol import ProtocolError, format_command, recv_message, send_message
 from .runner import build_root_env, run_command_streaming
 from .scope import CallerScope, PeerCreds, ScopeKey, get_peer_creds, resolve_scope
@@ -48,9 +49,9 @@ class AsudoDaemon:
     ) -> None:
         self.socket_path = socket_path
         self.idle_timeout = idle_timeout
-        self.authorizer: Authorizer = authorizer or PolkitAuthorizer(
-            action_id=POLKIT_ACTION_ID,
+        self.authorizer: Authorizer = authorizer or NativePromptAuthorizer(
             timeout=DEFAULT_AUTH_TIMEOUT,
+            fallback=PolkitAuthorizer(action_id=POLKIT_ACTION_ID, timeout=DEFAULT_AUTH_TIMEOUT),
         )
         self.notifier: Notifier = notifier or DesktopNotifier()
         self.leases = leases or LeaseStore(ttl=lease_ttl, max_ttl=max_lease_ttl)
