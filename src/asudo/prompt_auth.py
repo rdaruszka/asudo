@@ -34,6 +34,7 @@ def find_wayland_env(uid: int, caller_pid: int) -> dict[str, str] | None:
     qt_theme = ""
     xdg_config_home = ""
     xdg_desktop = ""
+    lang = ""
 
     # Inspect caller ancestry first for live session env
     for proc in walk_ancestry(caller_pid, reader=read_proc_info):
@@ -46,7 +47,9 @@ def find_wayland_env(uid: int, caller_pid: int) -> dict[str, str] | None:
             xdg_config_home = env["XDG_CONFIG_HOME"]
         if not xdg_desktop and env.get("XDG_CURRENT_DESKTOP"):
             xdg_desktop = env["XDG_CURRENT_DESKTOP"]
-        if wayland_display and qt_theme:
+        if not lang and env.get("LANG"):
+            lang = env["LANG"]
+        if wayland_display and qt_theme and lang:
             break
 
     # Fallback: scan /run/user/<uid>/wayland-*
@@ -71,6 +74,7 @@ def find_wayland_env(uid: int, caller_pid: int) -> dict[str, str] | None:
     out = {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": home,
+        "LANG": lang or "C.UTF-8",
         "XDG_RUNTIME_DIR": runtime_dir,
         "WAYLAND_DISPLAY": wayland_display,
         "QT_QPA_PLATFORM": "wayland",
@@ -166,6 +170,7 @@ class NativePromptAuthorizer:
         cwd: str,
         reason: str,
         cancellation_id: str | None = None,
+        stdin_preview: dict[str, object] | None = None,
     ) -> bool:
         if not self._admin_check(scope.username, scope.creds.uid):
             LOG.warning("User %s (uid=%d) is not in an admin group", scope.username, scope.creds.uid)
@@ -174,7 +179,9 @@ class NativePromptAuthorizer:
         wayland_env = self._find_env(scope.creds.uid, scope.creds.pid)
         if not wayland_env or not os.path.isfile(self.prompt_bin) or not os.access(self.prompt_bin, os.X_OK):
             LOG.info("Wayland prompt unavailable; falling back to Polkit")
-            return self.fallback.authorize(scope, command_display, cwd, reason, cancellation_id)
+            return self.fallback.authorize(
+                scope, command_display, cwd, reason, cancellation_id, stdin_preview=stdin_preview
+            )
 
         cancel_evt = threading.Event()
         if cancellation_id:
@@ -203,16 +210,17 @@ class NativePromptAuthorizer:
             start_new_session=True,
         )
 
-        _send_prompt_json(
-            prompt_proc,
-            {
-                "type": "init",
-                "thread": sanitize_display(scope.label, max_len=100),
-                "command": sanitize_display(command_display, max_len=300),
-                "reason": sanitize_display(reason, max_len=160),
-                "fprint": fprint_enabled,
-            },
-        )
+        init_payload: dict[str, object] = {
+            "type": "init",
+            "thread": sanitize_display(scope.label, max_len=100),
+            "command": sanitize_display(command_display, max_len=300),
+            "reason": sanitize_display(reason, max_len=160),
+            "fprint": fprint_enabled,
+        }
+        if stdin_preview:
+            init_payload["stdin"] = stdin_preview
+
+        _send_prompt_json(prompt_proc, init_payload)
 
         def _stop_fprint() -> None:
             with fprint_lock:

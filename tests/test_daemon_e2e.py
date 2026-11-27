@@ -8,7 +8,7 @@ from contextlib import redirect_stderr, redirect_stdout
 
 from asudo.cli import main as cli_main
 from asudo.cli import parse_cli_args
-from asudo.daemon import AsudoDaemon
+from asudo.daemon import AsudoDaemon, build_stdin_preview
 from asudo.leases import LeaseStore
 from asudo.polkit_auth import build_polkit_message
 from asudo.runner import build_root_env
@@ -20,12 +20,13 @@ class FakeAuthorizer:
         self.allow = allow
         self.calls: list[dict[str, str]] = []
 
-    def authorize(self, scope, command_display, cwd, reason, cancellation_id=None) -> bool:
+    def authorize(self, scope, command_display, cwd, reason, cancellation_id=None, stdin_preview=None) -> bool:
         self.calls.append({
             "agent": scope.label,
             "command": command_display,
             "cwd": cwd,
             "reason": reason,
+            "stdin_preview": stdin_preview,
         })
         return self.allow
 
@@ -57,6 +58,14 @@ class TestCliAndEnv(unittest.TestCase):
         self.assertEqual(msg, "My Thread\nCommand: systemctl restart nginx\nReason: Apply config")
         msg_no_reason = build_polkit_message("My Thread", "id", "")
         self.assertEqual(msg_no_reason, "My Thread\nCommand: id")
+
+    def test_build_stdin_preview(self) -> None:
+        self.assertIsNone(build_stdin_preview(b"", True))
+        self.assertEqual(build_stdin_preview(b"", False), {"streaming": True})
+        text_prev = build_stdin_preview(b"line1\nline2\n", True)
+        self.assertEqual(text_prev, {"text": "line1\nline2", "lines": 2, "truncated": False})
+        bin_prev = build_stdin_preview(b"\x00\x01\xff", True)
+        self.assertEqual(bin_prev, {"binary": True, "bytes": 3, "truncated": False})
 
     def test_build_root_env_strips_unsafe_vars(self) -> None:
         scope = CallerScope(
@@ -185,6 +194,39 @@ class TestDaemonEndToEnd(unittest.TestCase):
         self.assertEqual(code, 42)
         self.assertEqual(out, "")
         self.assertEqual(err.strip(), "oops")
+
+    def test_prefetched_heredoc_stdin_preview_and_execution(self) -> None:
+        import subprocess, sys
+
+        script = "print('from-heredoc', 2 + 2)\n"
+        repo_src = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        env = dict(os.environ, PYTHONPATH=repo_src)
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-c",
+                "import sys; from asudo.cli import main; raise SystemExit(main())",
+                "--socket",
+                self.sock_path,
+                "--reason",
+                "Run snippet",
+                "--",
+                sys.executable,
+                "-",
+            ],
+            input=script,
+            text=True,
+            capture_output=True,
+            env=env,
+            check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout.strip(), "from-heredoc 4")
+        self.assertEqual(len(self.authorizer.calls), 1)
+        prev = self.authorizer.calls[0]["stdin_preview"]
+        self.assertIsNotNone(prev)
+        self.assertEqual(prev["lines"], 1)
+        self.assertIn("from-heredoc", prev["text"])
 
 
 if __name__ == "__main__":

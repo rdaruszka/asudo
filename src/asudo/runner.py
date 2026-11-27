@@ -79,6 +79,8 @@ def run_command_streaming(
     env: dict[str, str],
     send_fn: Callable[[dict[str, object]], None],
     recv_fn: Callable[[], dict[str, object] | None],
+    initial_stdin: bytes = b"",
+    initial_stdin_eof: bool = False,
 ) -> int:
     """Spawn argv without a shell, stream stdio over the socket, and return exit code."""
     proc = subprocess.Popen(
@@ -97,6 +99,33 @@ def run_command_streaming(
     def _stdin_pump() -> None:
         assert proc.stdin is not None
         try:
+            if initial_stdin:
+                try:
+                    proc.stdin.write(initial_stdin)
+                    proc.stdin.flush()
+                except BrokenPipeError:
+                    return
+            if initial_stdin_eof:
+                try:
+                    proc.stdin.close()
+                except OSError:
+                    pass
+                # Still watch client socket for signals/disconnect until EOF
+                while True:
+                    msg = recv_fn()
+                    if msg is None:
+                        disconnected.set()
+                        terminate_process_group(proc)
+                        return
+                    if msg.get("type") == "signal":
+                        sig = getattr(signal, str(msg.get("signal")), None)
+                        if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+                            try:
+                                os.killpg(proc.pid, sig)
+                            except ProcessLookupError:
+                                pass
+                return
+
             while True:
                 msg = recv_fn()
                 if msg is None:

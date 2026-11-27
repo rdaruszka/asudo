@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import logging
 import os
 import select
@@ -32,6 +33,32 @@ from .scope import CallerScope, PeerCreds, ScopeKey, get_peer_creds, resolve_sco
 
 LOG = logging.getLogger("asudo.daemon")
 SD_LISTEN_FDS_START = 3
+MAX_PREFETCH_BYTES = 65536
+MAX_PREVIEW_CHARS = 16384
+
+
+def build_stdin_preview(data: bytes, stdin_eof: bool) -> dict[str, object] | None:
+    """Summarize prefetched stdin for display in the approval HUD."""
+    if not data:
+        if not stdin_eof:
+            return {"streaming": True}
+        return None
+    if b"\x00" in data:
+        return {"binary": True, "bytes": len(data), "truncated": not stdin_eof}
+    try:
+        text = data.decode("utf-8")
+    except UnicodeDecodeError:
+        return {"binary": True, "bytes": len(data), "truncated": not stdin_eof}
+    trimmed = text.rstrip("\n")
+    if not trimmed:
+        return None
+    lines = trimmed.splitlines()
+    truncated = (not stdin_eof) or len(trimmed) > MAX_PREVIEW_CHARS
+    return {
+        "text": trimmed[:MAX_PREVIEW_CHARS],
+        "lines": len(lines),
+        "truncated": truncated,
+    }
 
 
 class AsudoDaemon:
@@ -169,6 +196,7 @@ class AsudoDaemon:
         cmd_display: str,
         cwd: str,
         reason: str,
+        stdin_preview: dict[str, object] | None = None,
     ) -> bool:
         cancel_id = f"asudo-{uuid.uuid4().hex}"
         auth_done = threading.Event()
@@ -201,6 +229,7 @@ class AsudoDaemon:
                 cwd=cwd,
                 reason=reason,
                 cancellation_id=cancel_id,
+                stdin_preview=stdin_preview,
             )
             return authorized and not client_disconnected.is_set()
         finally:
@@ -270,6 +299,20 @@ class AsudoDaemon:
         ttl_override = int(raw_ttl) if isinstance(raw_ttl, int) and raw_ttl > 0 else None
         client_env = req.get("env") if isinstance(req.get("env"), dict) else {}
 
+        stdin_eof = bool(req.get("stdin_eof", False))
+        prefetched_stdin = b""
+        raw_prefetched = req.get("stdin_prefetched")
+        if isinstance(raw_prefetched, str) and raw_prefetched:
+            try:
+                prefetched_stdin = base64.b64decode(raw_prefetched, validate=True)
+            except ValueError:
+                send_message(conn, {"type": "error", "message": "Invalid base64 stdin_prefetched", "code": 2})
+                return
+            if len(prefetched_stdin) > MAX_PREFETCH_BYTES:
+                send_message(conn, {"type": "error", "message": "stdin_prefetched exceeds limit", "code": 2})
+                return
+
+        stdin_preview = build_stdin_preview(prefetched_stdin, stdin_eof)
         cmd_display = format_command(argv)
 
         # Serialize auth checks per agent scope so parallel first-run commands don't spawn duplicate popups
@@ -294,6 +337,7 @@ class AsudoDaemon:
                         cmd_display=cmd_display,
                         cwd=cwd,
                         reason=reason,
+                        stdin_preview=stdin_preview,
                     )
                 except Exception as exc:
                     LOG.warning("Polkit error uid=%d scope=%r: %s", creds.uid, scope.label, exc)
@@ -355,6 +399,8 @@ class AsudoDaemon:
                 env=env,
                 send_fn=lambda m: send_message(conn, m),
                 recv_fn=lambda: recv_message(stream),
+                initial_stdin=prefetched_stdin,
+                initial_stdin_eof=stdin_eof,
             )
         except FileNotFoundError:
             send_message(conn, {"type": "error", "message": f"Command not found: {argv[0]}", "code": 127})

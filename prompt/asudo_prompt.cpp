@@ -1,7 +1,7 @@
 // asudo-prompt: Native Wayland top-center authentication HUD (Qt6 + LayerShellQt)
 //
 // Communicates with asudo-daemon over private stdin/stdout NDJSON:
-//   stdin  -> {"type":"init","thread":"...","command":"...","reason":"...","fprint":true}
+//   stdin  -> {"type":"init","thread":"...","command":"...","reason":"...","fprint":true,"stdin":{...}}
 //   stdin  -> {"type":"status","state":"matched"|"retry"|"pw_failed"|"close"}
 //   stdout <- {"type":"password","value":"..."}
 //   stdout <- {"type":"cancel"}
@@ -12,6 +12,7 @@
 #include <QColor>
 #include <QEvent>
 #include <QFontDatabase>
+#include <QFontMetrics>
 #include <QFrame>
 #include <QHBoxLayout>
 #include <QJsonDocument>
@@ -22,6 +23,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
+#include <QPlainTextEdit>
 #include <QSocketNotifier>
 #include <QTimer>
 #include <QVBoxLayout>
@@ -54,6 +56,13 @@ QString escapeHtml(const QString &s) {
         else out += ch;
     }
     return out;
+}
+
+QString formatBytes(qint64 bytes) {
+    if (bytes >= 1024) {
+        return QStringLiteral("%1 KiB").arg(static_cast<double>(bytes) / 1024.0, 0, 'f', 1);
+    }
+    return QStringLiteral("%1 B").arg(bytes);
 }
 
 // Highlight binary token bold and flag tokens subtly muted using the live system palette.
@@ -155,18 +164,15 @@ protected:
         p.setPen(pen);
         p.setBrush(Qt::NoBrush);
 
-        // Scale 24x24 Lucide-style fingerprint arcs cleanly into widget rect
         const qreal side = qMin(width(), height()) - 2.0;
         p.translate((width() - side) / 2.0, (height() - side) / 2.0);
         p.scale(side / 24.0, side / 24.0);
 
-        // Outer top arc
         QPainterPath p1;
         p1.arcMoveTo(2.0, 2.0, 20.0, 20.0, 32);
         p1.arcTo(2.0, 2.0, 20.0, 20.0, 32, 148);
         p.drawPath(p1);
 
-        // Middle arc + right tail
         QPainterPath p2;
         p2.arcMoveTo(5.5, 5.5, 13.0, 13.0, 0);
         p2.arcTo(5.5, 5.5, 13.0, 13.0, 0, 195);
@@ -177,14 +183,12 @@ protected:
         p2r.quadTo(18.6, 16.8, 17.3, 21.0);
         p.drawPath(p2r);
 
-        // Inner ridge
         QPainterPath p3;
         p3.arcMoveTo(9.0, 9.0, 6.0, 6.0, 0);
         p3.arcTo(9.0, 9.0, 6.0, 6.0, 0, 180);
         p3.quadTo(9.0, 17.2, 8.2, 21.2);
         p.drawPath(p3);
 
-        // Center whorl + lower stem
         QPainterPath p4;
         p4.moveTo(12.0, 11.8);
         p4.quadTo(12.2, 16.8, 11.4, 21.6);
@@ -195,13 +199,11 @@ protected:
         p5.quadTo(15.1, 17.4, 14.2, 21.8);
         p.drawPath(p5);
 
-        // Left outer lower stroke
         QPainterPath p6;
         p6.moveTo(5.5, 14.0);
         p6.quadTo(5.3, 17.0, 4.6, 19.2);
         p.drawPath(p6);
 
-        // Right outer short arc
         QPainterPath p7;
         p7.moveTo(21.7, 10.6);
         p7.quadTo(22.0, 13.5, 21.5, 16.0);
@@ -219,7 +221,8 @@ public:
     PromptHud(const QString &threadTitle,
               const QString &command,
               const QString &reason,
-              bool hasFprint)
+              bool hasFprint,
+              const QJsonObject &stdinInfo)
         : m_hasFprint(hasFprint) {
         setWindowFlags(Qt::FramelessWindowHint | Qt::WindowStaysOnTopHint);
         setAttribute(Qt::WA_TranslucentBackground, true);
@@ -240,11 +243,11 @@ public:
             border.setAlphaF(0.20);
         }
 
-        // Subtle code surface slightly deeper/contrasted against window surface
         QColor codeBg = base;
         if (codeBg == bg) {
             codeBg = bg.lightness() < 128 ? bg.darker(125) : bg.lighter(108);
         }
+        QColor stdinBg = codeBg.lightness() < 128 ? codeBg.darker(115) : codeBg.lighter(104);
 
         m_borderNormal = border.name(QColor::HexArgb);
         m_borderError = QStringLiteral("#ef4444");
@@ -283,19 +286,143 @@ public:
         header->setFont(headFont);
         layout->addWidget(header);
 
-        // Row 2: Visually distinct monospace Command block
-        auto *cmdBox = new QLabel(m_card);
-        cmdBox->setWordWrap(true);
-        cmdBox->setTextFormat(Qt::RichText);
-        cmdBox->setTextInteractionFlags(Qt::TextSelectableByMouse);
+        // Row 2: Visually distinct monospace Command block (+ optional scrollable stdin preview)
         QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
         monoFont.setPointSizeF(qMax(9.5, headFont.pointSizeF()));
-        cmdBox->setFont(monoFont);
-        cmdBox->setText(formatCommandHtml(command, fg, muted));
-        cmdBox->setStyleSheet(QStringLiteral(
-            "background-color: %1; border: 1px solid %2; border-radius: 7px; padding: 7px 10px;")
-            .arg(m_codeBgCss, m_borderNormal));
-        layout->addWidget(cmdBox);
+
+        const bool hasStdin = !stdinInfo.isEmpty();
+        if (!hasStdin) {
+            auto *cmdBox = new QLabel(m_card);
+            cmdBox->setWordWrap(true);
+            cmdBox->setTextFormat(Qt::RichText);
+            cmdBox->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            cmdBox->setFont(monoFont);
+            cmdBox->setText(formatCommandHtml(command, fg, muted));
+            cmdBox->setStyleSheet(QStringLiteral(
+                "background-color: %1; border: 1px solid %2; border-radius: 7px; padding: 7px 10px;")
+                .arg(m_codeBgCss, m_borderNormal));
+            layout->addWidget(cmdBox);
+        } else {
+            auto *cmdWrap = new QFrame(m_card);
+            cmdWrap->setObjectName(QStringLiteral("cmdWrap"));
+            cmdWrap->setStyleSheet(QStringLiteral(
+                "#cmdWrap { background-color: %1; border: 1px solid %2; border-radius: 7px; }")
+                .arg(m_codeBgCss, m_borderNormal));
+            auto *cmdWrapLayout = new QVBoxLayout(cmdWrap);
+            cmdWrapLayout->setContentsMargins(0, 0, 0, 0);
+            cmdWrapLayout->setSpacing(0);
+
+            auto *topRow = new QWidget(cmdWrap);
+            auto *topRowLayout = new QHBoxLayout(topRow);
+            topRowLayout->setContentsMargins(10, 7, 10, 7);
+            topRowLayout->setSpacing(10);
+
+            auto *cmdLbl = new QLabel(topRow);
+            cmdLbl->setWordWrap(true);
+            cmdLbl->setTextFormat(Qt::RichText);
+            cmdLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
+            cmdLbl->setFont(monoFont);
+            cmdLbl->setText(formatCommandHtml(command, fg, muted));
+            topRowLayout->addWidget(cmdLbl, 1);
+
+            QString badgeText;
+            const QString stdinText = stdinInfo.value(QStringLiteral("text")).toString();
+            const int stdinLines = stdinInfo.value(QStringLiteral("lines")).toInt(0);
+            const bool stdinBinary = stdinInfo.value(QStringLiteral("binary")).toBool(false);
+            const bool stdinStreaming = stdinInfo.value(QStringLiteral("streaming")).toBool(false);
+            const bool stdinTruncated = stdinInfo.value(QStringLiteral("truncated")).toBool(false);
+
+            if (!stdinText.isEmpty()) {
+                badgeText = QStringLiteral("%1%2 %3 \u00b7 stdin")
+                                .arg(stdinLines)
+                                .arg(stdinTruncated ? QStringLiteral("+") : QString())
+                                .arg(stdinLines == 1 ? QStringLiteral("line") : QStringLiteral("lines"));
+            } else if (stdinBinary) {
+                const qint64 bytes = stdinInfo.value(QStringLiteral("bytes")).toInteger(0);
+                badgeText = QStringLiteral("%1%2 \u00b7 binary stdin")
+                                .arg(formatBytes(bytes))
+                                .arg(stdinTruncated ? QStringLiteral("+") : QString());
+            } else if (stdinStreaming) {
+                badgeText = QStringLiteral("streaming \u00b7 stdin");
+            }
+
+            if (!badgeText.isEmpty()) {
+                auto *badge = new QLabel(badgeText, topRow);
+                QFont badgeFont = font();
+                badgeFont.setPointSizeF(qMax(8.0, headFont.pointSizeF() - 1.5));
+                badge->setFont(badgeFont);
+                badge->setStyleSheet(QStringLiteral("color: %1;").arg(muted.name(QColor::HexArgb)));
+                topRowLayout->addWidget(badge, 0, Qt::AlignRight | Qt::AlignVCenter);
+            }
+
+            cmdWrapLayout->addWidget(topRow);
+
+            if (!stdinText.isEmpty()) {
+                auto *sep = new QFrame(cmdWrap);
+                sep->setFixedHeight(1);
+                sep->setStyleSheet(QStringLiteral("background-color: %1;").arg(m_borderNormal));
+                cmdWrapLayout->addWidget(sep);
+
+                auto *previewBox = new QWidget(cmdWrap);
+                previewBox->setObjectName(QStringLiteral("stdinPreview"));
+                previewBox->setStyleSheet(QStringLiteral(
+                    "#stdinPreview { background-color: %1; border-bottom-left-radius: 6px; border-bottom-right-radius: 6px; }")
+                    .arg(stdinBg.name(QColor::HexArgb)));
+                auto *previewLayout = new QVBoxLayout(previewBox);
+                previewLayout->setContentsMargins(10, 6, 6, 6);
+                previewLayout->setSpacing(3);
+
+                auto *editor = new QPlainTextEdit(previewBox);
+                editor->setReadOnly(true);
+                editor->setFrameStyle(QFrame::NoFrame);
+                editor->setFocusPolicy(Qt::NoFocus);
+                editor->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+                editor->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+                editor->setLineWrapMode(QPlainTextEdit::WidgetWidth);
+                editor->document()->setDocumentMargin(0);
+
+                QFont previewFont = monoFont;
+                previewFont.setPointSizeF(qMax(8.5, monoFont.pointSizeF() - 1.0));
+                editor->setFont(previewFont);
+                editor->setPlainText(stdinText);
+
+                QColor previewFg = fg;
+                previewFg.setAlphaF(0.82);
+                editor->setStyleSheet(QStringLiteral(
+                    "QPlainTextEdit { background: transparent; border: none; color: %1; }")
+                    .arg(previewFg.name(QColor::HexArgb)));
+
+                const int visibleLines = qBound(1, stdinLines, 5);
+                const int linePx = QFontMetrics(previewFont).lineSpacing();
+                editor->setFixedHeight(visibleLines * linePx + 4);
+                previewLayout->addWidget(editor);
+
+                if (stdinLines > 5 || stdinTruncated) {
+                    const int extra = qMax(0, stdinLines - 5);
+                    QString hint;
+                    if (extra > 0) {
+                        hint = QStringLiteral("+ %1%2 more %3 (scroll to inspect)")
+                                   .arg(extra)
+                                   .arg(stdinTruncated ? QStringLiteral("+") : QString())
+                                   .arg(extra == 1 ? QStringLiteral("line") : QStringLiteral("lines"));
+                    } else {
+                        hint = QStringLiteral("truncated at preview limit (scroll to inspect)");
+                    }
+                    auto *moreLbl = new QLabel(hint, previewBox);
+                    QFont moreFont = font();
+                    moreFont.setPointSizeF(qMax(8.0, headFont.pointSizeF() - 1.5));
+                    moreLbl->setFont(moreFont);
+                    QColor moreCol = muted;
+                    moreCol.setAlphaF(0.8);
+                    moreLbl->setStyleSheet(QStringLiteral("color: %1;").arg(moreCol.name(QColor::HexArgb)));
+                    previewLayout->addWidget(moreLbl);
+                }
+
+                cmdWrapLayout->addWidget(previewBox);
+            }
+
+            layout->addWidget(cmdWrap);
+        }
 
         // Row 3 (2C unified auth box): Password input + vertical divider + fingerprint icon
         m_authBox = new QFrame(m_card);
@@ -432,7 +559,6 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
-    // Read single init JSON line from stdin before initializing Qt
     std::string initLine;
     if (!std::getline(std::cin, initLine)) {
         return 1;
@@ -446,12 +572,12 @@ int main(int argc, char **argv) {
     const QString command = init.value(QStringLiteral("command")).toString();
     const QString reason = init.value(QStringLiteral("reason")).toString();
     const bool hasFprint = init.value(QStringLiteral("fprint")).toBool(true);
+    const QJsonObject stdinInfo = init.value(QStringLiteral("stdin")).toObject();
 
     QApplication app(argc, argv);
 
-    PromptHud hud(threadTitle, command, reason, hasFprint);
+    PromptHud hud(threadTitle, command, reason, hasFprint, stdinInfo);
 
-    // Configure Wayland layer-shell anchored top-center on active output
     hud.winId();
     if (QWindow *wh = hud.windowHandle()) {
         if (auto *ls = LayerShellQt::Window::get(wh)) {
@@ -465,7 +591,6 @@ int main(int argc, char **argv) {
         }
     }
 
-    // Watch stdin asynchronously for daemon status updates (matched / retry / pw_failed / close)
     int flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
     if (flags >= 0) {
         ::fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);

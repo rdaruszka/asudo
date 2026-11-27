@@ -18,6 +18,7 @@ class Authorizer(Protocol):
         cwd: str,
         reason: str,
         cancellation_id: str | None = None,
+        stdin_preview: dict[str, object] | None = None,
     ) -> bool: ...
 
     def cancel(self, cancellation_id: str) -> None: ...
@@ -61,6 +62,7 @@ class PolkitAuthorizer:
         cwd: str,
         reason: str,
         cancellation_id: str | None = None,
+        stdin_preview: dict[str, object] | None = None,
     ) -> bool:
         import dbus  # Imported lazily so unit tests work without system D-Bus
 

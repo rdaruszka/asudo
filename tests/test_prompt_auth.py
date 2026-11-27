@@ -22,7 +22,7 @@ class _DummyFallback:
         self.allow = allow
         self.called = 0
 
-    def authorize(self, scope, command_display, cwd, reason, cancellation_id=None) -> bool:
+    def authorize(self, scope, command_display, cwd, reason, cancellation_id=None, stdin_preview=None) -> bool:
         self.called += 1
         return self.allow
 

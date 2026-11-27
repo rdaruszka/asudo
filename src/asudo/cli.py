@@ -5,15 +5,73 @@ from __future__ import annotations
 import argparse
 import base64
 import os
+import select
 import signal
 import socket
+import stat
 import sys
 import threading
+import time
 from typing import Any
 
 from . import DEFAULT_SOCKET_PATH, __version__
 from .protocol import ProtocolError, format_duration, recv_message, send_message
 from .runner import SAFE_ENV_KEYS
+
+MAX_STDIN_PREFETCH = 65536  # 64 KiB cap for pre-auth stdin inspection
+
+
+def _prefetch_stdin() -> tuple[bytes, bool]:
+    """Read already-available non-TTY stdin up to MAX_STDIN_PREFETCH bytes.
+
+    Returns (data, reached_eof). Never blocks on interactive TTYs or slow streams.
+    """
+    try:
+        if sys.stdin.isatty():
+            return b"", True
+        fd = sys.stdin.fileno()
+        st = os.fstat(fd)
+    except (OSError, ValueError):
+        return b"", True
+
+    # Regular file (e.g. bash <<'EOF' heredoc or '< file'): read immediately without blocking.
+    if stat.S_ISREG(st.st_mode):
+        chunks: list[bytes] = []
+        total = 0
+        while total < MAX_STDIN_PREFETCH:
+            chunk = os.read(fd, min(16384, MAX_STDIN_PREFETCH - total))
+            if not chunk:
+                return b"".join(chunks), True
+            chunks.append(chunk)
+            total += len(chunk)
+        # Check if we are already at EOF
+        pos = os.lseek(fd, 0, os.SEEK_CUR)
+        return b"".join(chunks), pos >= st.st_size
+
+    # Pipe/FIFO: drain any immediately available bytes within a short budget.
+    if stat.S_ISFIFO(st.st_mode) or stat.S_ISSOCK(st.st_mode):
+        chunks = []
+        total = 0
+        deadline = time.monotonic() + 0.08
+        while total < MAX_STDIN_PREFETCH:
+            rem = deadline - time.monotonic()
+            if rem <= 0:
+                return b"".join(chunks), False
+            try:
+                readable, _, _ = select.select([fd], [], [], min(0.025, rem))
+            except (OSError, ValueError):
+                return b"".join(chunks), True
+            if not readable:
+                return b"".join(chunks), False
+            chunk = os.read(fd, min(16384, MAX_STDIN_PREFETCH - total))
+            if not chunk:
+                return b"".join(chunks), True
+            chunks.append(chunk)
+            total += len(chunk)
+        return b"".join(chunks), False
+
+    # Character devices such as /dev/null
+    return b"", True
 
 
 def _collect_safe_env() -> dict[str, str]:
@@ -134,14 +192,20 @@ def main(raw_argv: list[str] | None = None) -> int:
     except OSError:
         cwd = "/"
 
+    prefetched_stdin = b""
+    stdin_eof = True
     req: dict[str, Any] = {"op": op, "cwd": cwd}
     if op == "exec":
+        prefetched_stdin, stdin_eof = _prefetch_stdin()
         req.update({
             "argv": cmd,
             "reason": args.reason,
             "once": args.once,
             "env": _collect_safe_env(),
+            "stdin_eof": stdin_eof,
         })
+        if prefetched_stdin:
+            req["stdin_prefetched"] = base64.b64encode(prefetched_stdin).decode("ascii")
 
     send_lock = threading.Lock()
 
@@ -224,13 +288,8 @@ def main(raw_argv: list[str] | None = None) -> int:
                 continue
             if mtype == "started":
                 started.set()
-                if not sys.stdin.isatty():
+                if not stdin_eof:
                     threading.Thread(target=_forward_stdin, daemon=True).start()
-                else:
-                    try:
-                        _safe_send({"type": "stdin_eof"})
-                    except OSError:
-                        pass
                 continue
             if mtype == "stdout":
                 data = base64.b64decode(msg.get("data", ""))
