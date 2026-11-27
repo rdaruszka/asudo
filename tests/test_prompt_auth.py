@@ -182,6 +182,47 @@ sys.exit(1)
         )
         self.assertTrue(auth.authorize(self.scope, "id", "/tmp", "Check uid"))
 
+    def test_matched_returns_immediately_without_waiting_for_fprint_release(self) -> None:
+        import time
+
+        prompt_script = _make_script(
+            self.tmpdir.name,
+            "fake_prompt_fast.py",
+            """
+import json, sys
+_ = json.loads(sys.stdin.readline())
+st = json.loads(sys.stdin.readline())
+assert st == {"type": "status", "state": "matched"}
+""",
+        )
+        # Simulates Goodix VerifyStop/Release taking 2s after verify-match
+        fprint_helper = _make_script(
+            self.tmpdir.name,
+            "fake_fprint_slow_release.py",
+            """
+import json, sys, time
+sys.stdout.write(json.dumps({"type": "matched"}) + "\\n")
+sys.stdout.flush()
+time.sleep(2.0)
+sys.exit(0)
+""",
+        )
+        auth = NativePromptAuthorizer(
+            prompt_bin=prompt_script,
+            fprint_helper_bin=fprint_helper,
+            fprintd_verify_bin=None,
+            fallback=_DummyFallback(),
+            admin_check=lambda u, uid: True,
+            password_verifier=lambda u, pw: False,
+            env_finder=lambda uid, pid: {"PATH": os.environ.get("PATH", "/usr/bin")},
+            fprint_checker=lambda u: True,
+        )
+        t0 = time.monotonic()
+        ok = auth.authorize(self.scope, "id", "/tmp", "Fast match")
+        elapsed = time.monotonic() - t0
+        self.assertTrue(ok)
+        self.assertLess(elapsed, 0.8)
+
     def test_cancel_denies_authorization(self) -> None:
         prompt_script = _make_script(
             self.tmpdir.name,

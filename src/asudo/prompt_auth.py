@@ -295,8 +295,32 @@ class NativePromptAuthorizer:
                         _send_prompt_json(prompt_proc, {"type": "status", "state": "unavailable", "hint": hint})
                     elif etype == "matched":
                         matched = True
+                        result["authorized"] = True
+                        _send_prompt_json(prompt_proc, {"type": "status", "state": "matched"})
+                        # Detach fp from _stop_fprint so VerifyStop/Release can finish cleanly
+                        # in the background while the HUD closes and the command runs immediately.
+                        with fprint_lock:
+                            if fprint_proc_box["proc"] is fp:
+                                fprint_proc_box["proc"] = None
+                        done_evt.set()
+                        break
             except OSError:
                 pass
+
+            if matched:
+                def _reap(proc: subprocess.Popen[bytes]) -> None:
+                    try:
+                        proc.wait(timeout=5.0)
+                    except subprocess.TimeoutExpired:
+                        _kill_proc(proc)
+                    try:
+                        if proc.stdout is not None:
+                            proc.stdout.close()
+                    except OSError:
+                        pass
+
+                threading.Thread(target=_reap, args=(fp,), daemon=True).start()
+                return
 
             rc = fp.wait()
             try:
