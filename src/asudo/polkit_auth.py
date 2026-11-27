@@ -71,10 +71,10 @@ class PolkitAuthorizer:
 
             details = dbus.Dictionary(
                 {
-                    "agent": sanitize_display(scope.label, max_len=80),
+                    "agent": sanitize_display(scope.label, max_len=100),
                     "command": sanitize_display(command_display, max_len=240),
                     "cwd": sanitize_display(cwd or "/", max_len=160),
-                    "reason": sanitize_display(reason or "(none provided)", max_len=160),
+                    "reason": sanitize_display(reason or "(none)", max_len=160),
                 },
                 signature="ss",
             )

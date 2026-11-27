@@ -10,6 +10,7 @@ from dataclasses import dataclass
 from typing import Callable
 
 from .protocol import sanitize_display
+from .t3_threads import resolve_root_thread_title
 
 KNOWN_AGENT_HARNESSES = frozenset({
     "antigravity",
@@ -181,6 +182,7 @@ def resolve_scope(
     creds: PeerCreds,
     cwd: str = "",
     reader: Callable[[int], ProcInfo | None] = read_proc_info,
+    title_resolver: Callable[[int, str], str | None] = resolve_root_thread_title,
 ) -> CallerScope:
     """Resolve an unforgeable per-agent scope for the connecting process.
 
@@ -229,15 +231,16 @@ def resolve_scope(
         anchor = chain[1] if len(chain) > 1 else caller
 
     harness = sanitize_display(anchor.comm, max_len=32) or "agent"
-    cwd_base = sanitize_display(os.path.basename(cwd.rstrip("/")) if cwd else "", max_len=40)
-    short_tid = sanitize_display(thread_id[:8], max_len=12) if thread_id else ""
+    thread_title = title_resolver(creds.uid, thread_id) if thread_id else None
 
-    parts = [harness]
-    if cwd_base:
-        parts.append(cwd_base)
-    if short_tid:
-        parts.append(f"#{short_tid}")
-    label = " / ".join(parts)
+    if thread_title:
+        label = thread_title
+    else:
+        cwd_base = sanitize_display(os.path.basename(cwd.rstrip("/")) if cwd else "", max_len=40)
+        if cwd_base:
+            label = f"{harness} ({cwd_base})"
+        else:
+            label = harness
 
     key = ScopeKey(
         uid=creds.uid,

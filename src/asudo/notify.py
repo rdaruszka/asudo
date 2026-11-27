@@ -42,8 +42,8 @@ class DesktopNotifier:
         if not os.path.exists(bus_path):
             return
 
-        title = f"asudo ({sanitize_display(agent_label, max_len=60)})"
-        body = f"{sanitize_display(command_display, max_len=160)}\nLease: {format_duration(remaining_seconds)} left"
+        title = f"asudo · {sanitize_display(agent_label, max_len=80)}"
+        body = f"{sanitize_display(command_display, max_len=160)}\n{format_duration(remaining_seconds)} left"
 
         env = {
             "PATH": "/usr/local/bin:/usr/bin:/bin",

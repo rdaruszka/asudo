@@ -36,13 +36,22 @@ class TestScope(unittest.TestCase):
             PeerCreds(pid=500, uid=1000, gid=1000),
             cwd="/tmp/example-repo",
             reader=procs.get,
+            title_resolver=lambda uid, tid: "My Top Thread" if tid == "real-thread-1111" else None,
         )
         self.assertEqual(scope.key.anchor_pid, 300)
         self.assertEqual(scope.key.anchor_starttime, 3000)
         self.assertEqual(scope.key.thread_id, "real-thread-1111")
         self.assertEqual(scope.harness, "claude")
-        self.assertIn("example-repo", scope.label)
-        self.assertIn("#real-thr", scope.label)
+        self.assertEqual(scope.label, "My Top Thread")
+
+        # Fallback label when T3 DB title is unavailable
+        scope_fallback = resolve_scope(
+            PeerCreds(pid=500, uid=1000, gid=1000),
+            cwd="/tmp/example-repo",
+            reader=procs.get,
+            title_resolver=lambda uid, tid: None,
+        )
+        self.assertEqual(scope_fallback.label, "claude (example-repo)")
 
     def test_parallel_threads_produce_distinct_scopes(self) -> None:
         procs_a = {
