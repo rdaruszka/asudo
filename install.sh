@@ -27,8 +27,11 @@ install -m 0644 "${ROOT_DIR}/systemd/asudo.socket" /etc/systemd/system/asudo.soc
 install -m 0644 "${ROOT_DIR}/systemd/asudo.service" /etc/systemd/system/asudo.service
 
 systemctl daemon-reload
-systemctl stop asudo.service 2>/dev/null || true
 systemctl enable --now asudo.socket
+if systemctl is-active --quiet asudo.service; then
+  # Defer stop briefly in a separate unit so self-upgrading via asudo exits cleanly.
+  systemd-run --quiet --no-block --collect /bin/sh -c 'sleep 0.2; systemctl stop asudo.service'
+fi
 
 echo "asudo installed successfully."
 echo "Test with: asudo --reason 'Verify fingerprint elevation' -- id"
