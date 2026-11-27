@@ -104,29 +104,79 @@ assert st2 == {"type": "status", "state": "matched"}
             """
 import json, sys
 _ = json.loads(sys.stdin.readline())
-st1 = json.loads(sys.stdin.readline())
-assert st1 == {"type": "status", "state": "retry"}
-st2 = json.loads(sys.stdin.readline())
-assert st2 == {"type": "status", "state": "matched"}
+seen = []
+for _ in range(5):
+    seen.append(json.loads(sys.stdin.readline()))
+assert seen[0] == {"type": "status", "state": "arming"}
+assert seen[1] == {"type": "status", "state": "ready"}
+assert seen[2] == {"type": "status", "state": "reading"}
+assert seen[3]["state"] == "retry"
+assert "lift & try again" in seen[3]["hint"]
+assert seen[4] == {"type": "status", "state": "matched"}
 """,
         )
-        fprint_script = _make_script(
+        fprint_helper = _make_script(
             self.tmpdir.name,
-            "fake_fprint.py",
+            "fake_fprint_dbus.py",
             """
-import sys, time
-print("Verify result: verify-retry-scan (not done)", flush=True)
+import json, sys, time
+def emit(obj):
+    sys.stdout.write(json.dumps(obj) + "\\n")
+    sys.stdout.flush()
+emit({"type": "state", "state": "arming"})
+emit({"type": "state", "state": "ready"})
+emit({"type": "state", "state": "reading"})
+emit({"type": "failed", "code": "verify-no-match", "hint": "No match", "finger_present": True})
 time.sleep(0.05)
-print("Verify result: verify-match (done)", flush=True)
+emit({"type": "matched"})
 sys.exit(0)
 """,
         )
         auth = NativePromptAuthorizer(
             prompt_bin=prompt_script,
-            fprintd_verify_bin=fprint_script,
+            fprint_helper_bin=fprint_helper,
+            fprintd_verify_bin=None,
             fallback=_DummyFallback(),
             admin_check=lambda u, uid: True,
             password_verifier=lambda u, pw: False,
+            env_finder=lambda uid, pid: {"PATH": os.environ.get("PATH", "/usr/bin")},
+            fprint_checker=lambda u: True,
+        )
+        self.assertTrue(auth.authorize(self.scope, "id", "/tmp", "Check uid"))
+
+    def test_fprint_unavailable_falls_back_to_password(self) -> None:
+        prompt_script = _make_script(
+            self.tmpdir.name,
+            "fake_prompt_unavail.py",
+            """
+import json, sys
+_ = json.loads(sys.stdin.readline())
+st1 = json.loads(sys.stdin.readline())
+assert st1["state"] == "unavailable"
+assert "Sensor busy" in st1["hint"]
+sys.stdout.write(json.dumps({"type": "password", "value": "secret"}) + "\\n")
+sys.stdout.flush()
+st2 = json.loads(sys.stdin.readline())
+assert st2 == {"type": "status", "state": "matched"}
+""",
+        )
+        fprint_helper = _make_script(
+            self.tmpdir.name,
+            "fake_fprint_busy.py",
+            """
+import json, sys
+sys.stdout.write(json.dumps({"type": "unavailable", "reason": "busy"}) + "\\n")
+sys.stdout.flush()
+sys.exit(1)
+""",
+        )
+        auth = NativePromptAuthorizer(
+            prompt_bin=prompt_script,
+            fprint_helper_bin=fprint_helper,
+            fprintd_verify_bin=None,
+            fallback=_DummyFallback(),
+            admin_check=lambda u, uid: True,
+            password_verifier=lambda u, pw: pw == "secret",
             env_finder=lambda uid, pid: {"PATH": os.environ.get("PATH", "/usr/bin")},
             fprint_checker=lambda u: True,
         )

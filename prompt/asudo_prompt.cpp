@@ -2,7 +2,7 @@
 //
 // Communicates with asudo-daemon over private stdin/stdout NDJSON:
 //   stdin  -> {"type":"init","thread":"...","command":"...","reason":"...","fprint":true,"stdin":{...}}
-//   stdin  -> {"type":"status","state":"matched"|"retry"|"pw_failed"|"close"}
+//   stdin  -> {"type":"status","state":"arming"|"ready"|"reading"|"retry"|"pw_failed"|"unavailable"|"matched"|"close","hint":"..."}
 //   stdout <- {"type":"password","value":"..."}
 //   stdout <- {"type":"cancel"}
 
@@ -113,30 +113,32 @@ QString formatCommandHtml(const QString &cmd, const QColor &fg, const QColor &mu
 
 class FingerprintWidget : public QWidget {
 public:
-    enum class State { Armed, Matched, Error, Disabled };
+    enum class State { Arming, Ready, Reading, Error, Unavailable };
 
     explicit FingerprintWidget(bool enabled, QWidget *parent = nullptr)
-        : QWidget(parent), m_state(enabled ? State::Armed : State::Disabled) {
-        setFixedSize(26, 22);
-        m_pulseTimer.setInterval(45);
-        connect(&m_pulseTimer, &QTimer::timeout, this, [this]() {
-            m_phase += 0.12;
+        : QWidget(parent), m_state(enabled ? State::Arming : State::Unavailable) {
+        setFixedSize(28, 24);
+        m_animTimer.setInterval(33); // ~30 fps smooth animation
+        connect(&m_animTimer, &QTimer::timeout, this, [this]() {
+            m_phase += 0.085;
             update();
         });
         if (enabled) {
-            m_pulseTimer.start();
+            m_animTimer.start();
         }
     }
 
     void setState(State s) {
         m_state = s;
-        if (s == State::Armed) {
-            if (!m_pulseTimer.isActive()) m_pulseTimer.start();
+        if (s == State::Arming || s == State::Ready || s == State::Reading) {
+            if (!m_animTimer.isActive()) m_animTimer.start();
         } else {
-            m_pulseTimer.stop();
+            m_animTimer.stop();
         }
         update();
     }
+
+    State state() const { return m_state; }
 
 protected:
     void paintEvent(QPaintEvent *) override {
@@ -144,27 +146,85 @@ protected:
         p.setRenderHint(QPainter::Antialiasing, true);
 
         const QPalette pal = palette();
-        QColor color = pal.color(QPalette::WindowText);
-        qreal alpha = 0.85;
+        const QColor fg = pal.color(QPalette::WindowText);
+        const QColor accent = pal.color(QPalette::Highlight).isValid()
+                                  ? pal.color(QPalette::Highlight)
+                                  : fg;
+        const QRectF bounds(1.5, 1.5, width() - 3.0, height() - 3.0);
+        const QPointF center = bounds.center();
 
-        if (m_state == State::Disabled) {
-            alpha = 0.22;
-        } else if (m_state == State::Armed) {
-            alpha = 0.62 + 0.34 * (0.5 + 0.5 * std::sin(m_phase));
-        } else if (m_state == State::Matched) {
-            color = QColor(QStringLiteral("#22c55e"));
-            alpha = 1.0;
+        // 1. Live background / perimeter status indicator
+        if (m_state == State::Arming) {
+            // Subtle rotating arc while sensor wakes up (~180ms)
+            QColor arcCol = fg;
+            arcCol.setAlphaF(0.45);
+            QPen arcPen(arcCol, 1.4, Qt::SolidLine, Qt::RoundCap);
+            p.setPen(arcPen);
+            p.setBrush(Qt::NoBrush);
+            const qreal r = qMin(bounds.width(), bounds.height()) / 2.0 - 0.5;
+            const QRectF ringRect(center.x() - r, center.y() - r, r * 2.0, r * 2.0);
+            const int startDeg = static_cast<int>(std::fmod(m_phase * 140.0, 360.0));
+            p.drawArc(ringRect, -startDeg * 16, -95 * 16);
+        } else if (m_state == State::Ready) {
+            // Clearly visible breathing halo + subtle expanding ring so you know it's armed
+            const qreal cycle = std::fmod(m_phase * 0.35, 1.0); // 0..1 repeating ~1.9s
+            const qreal maxR = qMin(bounds.width(), bounds.height()) / 2.0;
+
+            QColor glow = fg;
+            glow.setAlphaF(0.06 + 0.08 * (0.5 + 0.5 * std::sin(m_phase * 1.4)));
+            p.setPen(Qt::NoPen);
+            p.setBrush(glow);
+            p.drawEllipse(center, maxR - 1.0, maxR - 1.0);
+
+            const qreal ringR = 5.0 + cycle * (maxR - 5.2);
+            QColor ringCol = fg;
+            ringCol.setAlphaF((1.0 - cycle) * 0.42);
+            p.setPen(QPen(ringCol, 1.1));
+            p.setBrush(Qt::NoBrush);
+            p.drawEllipse(center, ringR, ringR);
+        } else if (m_state == State::Reading) {
+            // Bright active ring + vertical scan sweep while finger is present
+            const qreal maxR = qMin(bounds.width(), bounds.height()) / 2.0 - 0.5;
+            QColor ringCol = accent;
+            ringCol.setAlphaF(0.75);
+            p.setPen(QPen(ringCol, 1.5));
+            QColor fill = accent;
+            fill.setAlphaF(0.14);
+            p.setBrush(fill);
+            p.drawEllipse(center, maxR, maxR);
         } else if (m_state == State::Error) {
-            color = QColor(QStringLiteral("#ef4444"));
-            alpha = 1.0;
+            const qreal maxR = qMin(bounds.width(), bounds.height()) / 2.0 - 0.5;
+            QColor errFill(QStringLiteral("#ef4444"));
+            errFill.setAlphaF(0.18);
+            p.setPen(Qt::NoPen);
+            p.setBrush(errFill);
+            p.drawEllipse(center, maxR, maxR);
         }
 
-        color.setAlphaF(alpha);
-        QPen pen(color, 1.7, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
+        // 2. Fingerprint ridge glyph
+        QColor glyphCol = fg;
+        qreal glyphAlpha = 0.92;
+        if (m_state == State::Arming) {
+            glyphAlpha = 0.38;
+        } else if (m_state == State::Ready) {
+            glyphAlpha = 0.78 + 0.22 * (0.5 + 0.5 * std::sin(m_phase * 1.4));
+        } else if (m_state == State::Reading) {
+            glyphCol = accent;
+            glyphAlpha = 1.0;
+        } else if (m_state == State::Error) {
+            glyphCol = QColor(QStringLiteral("#ef4444"));
+            glyphAlpha = 1.0;
+        } else if (m_state == State::Unavailable) {
+            glyphAlpha = 0.24;
+        }
+
+        glyphCol.setAlphaF(glyphAlpha);
+        p.save();
+        QPen pen(glyphCol, 1.65, Qt::SolidLine, Qt::RoundCap, Qt::RoundJoin);
         p.setPen(pen);
         p.setBrush(Qt::NoBrush);
 
-        const qreal side = qMin(width(), height()) - 2.0;
+        const qreal side = qMin(width(), height()) - 6.0;
         p.translate((width() - side) / 2.0, (height() - side) / 2.0);
         p.scale(side / 24.0, side / 24.0);
 
@@ -208,12 +268,30 @@ protected:
         p7.moveTo(21.7, 10.6);
         p7.quadTo(22.0, 13.5, 21.5, 16.0);
         p.drawPath(p7);
+
+        // Diagonal slash when unavailable
+        if (m_state == State::Unavailable) {
+            QColor slash = fg;
+            slash.setAlphaF(0.42);
+            p.setPen(QPen(slash, 1.8, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(3.5, 20.5), QPointF(20.5, 3.5));
+        }
+
+        // Fast horizontal scan-bar sweep while actively reading
+        if (m_state == State::Reading) {
+            const qreal y = 3.0 + 18.0 * (0.5 + 0.5 * std::sin(m_phase * 5.0));
+            QColor bar = fg;
+            bar.setAlphaF(0.95);
+            p.setPen(QPen(bar, 1.6, Qt::SolidLine, Qt::RoundCap));
+            p.drawLine(QPointF(2.5, y), QPointF(21.5, y));
+        }
+        p.restore();
     }
 
 private:
     State m_state;
     qreal m_phase = 0.0;
-    QTimer m_pulseTimer;
+    QTimer m_animTimer;
 };
 
 class PromptHud : public QWidget {
@@ -251,7 +329,6 @@ public:
 
         m_borderNormal = border.name(QColor::HexArgb);
         m_borderError = QStringLiteral("#ef4444");
-        m_borderMatch = QStringLiteral("#22c55e");
         m_codeBgCss = codeBg.name(QColor::HexArgb);
 
         auto *outer = new QVBoxLayout(this);
@@ -424,14 +501,19 @@ public:
             layout->addWidget(cmdWrap);
         }
 
-        // Row 3 (2C unified auth box): Password input + vertical divider + fingerprint icon
-        m_authBox = new QFrame(m_card);
+        // Row 3 (2C unified auth box): wrapped in a shake container for horizontal feedback
+        m_shakeWrap = new QWidget(m_card);
+        m_shakeLayout = new QHBoxLayout(m_shakeWrap);
+        m_shakeLayout->setContentsMargins(0, 0, 0, 0);
+        m_shakeLayout->setSpacing(0);
+
+        m_authBox = new QFrame(m_shakeWrap);
         m_authBox->setObjectName(QStringLiteral("authBox"));
         m_authBox->setFixedHeight(34);
         applyAuthBoxStyle(m_borderNormal);
 
         auto *authLayout = new QHBoxLayout(m_authBox);
-        authLayout->setContentsMargins(10, 0, 8, 0);
+        authLayout->setContentsMargins(10, 0, 7, 0);
         authLayout->setSpacing(8);
 
         m_pwEdit = new QLineEdit(m_authBox);
@@ -451,7 +533,42 @@ public:
         m_fpWidget = new FingerprintWidget(hasFprint, m_authBox);
         authLayout->addWidget(m_fpWidget);
 
-        layout->addWidget(m_authBox);
+        m_shakeLayout->addWidget(m_authBox);
+        layout->addWidget(m_shakeWrap);
+
+        // Damped horizontal shake timer (~260ms)
+        m_shakeTimer.setInterval(16);
+        connect(&m_shakeTimer, &QTimer::timeout, this, [this]() {
+            ++m_shakeStep;
+            static constexpr int kOffsets[] = {5, -5, 4, -4, 3, -3, 2, -2, 1, -1, 0};
+            static constexpr int kCount = static_cast<int>(sizeof(kOffsets) / sizeof(kOffsets[0]));
+            if (m_shakeStep >= kCount) {
+                m_shakeLayout->setContentsMargins(0, 0, 0, 0);
+                m_shakeTimer.stop();
+                return;
+            }
+            const int dx = kOffsets[m_shakeStep];
+            if (dx >= 0) {
+                m_shakeLayout->setContentsMargins(dx, 0, 0, 0);
+            } else {
+                m_shakeLayout->setContentsMargins(0, 0, -dx, 0);
+            }
+        });
+
+        // Timer to clear temporary placeholder feedback
+        m_hintTimer.setSingleShot(true);
+        connect(&m_hintTimer, &QTimer::timeout, this, [this]() {
+            if (!m_done) {
+                applyAuthBoxStyle(m_borderNormal);
+                if (m_fpWidget->state() == FingerprintWidget::State::Error) {
+                    m_fpWidget->setState(m_hasFprint ? FingerprintWidget::State::Ready
+                                                     : FingerprintWidget::State::Unavailable);
+                }
+                if (m_fpWidget->state() != FingerprintWidget::State::Unavailable) {
+                    m_pwEdit->setPlaceholderText(QStringLiteral("Password"));
+                }
+            }
+        });
 
         connect(m_pwEdit, &QLineEdit::returnPressed, this, [this]() {
             if (m_done) return;
@@ -472,34 +589,57 @@ public:
         m_pwEdit->setFocus(Qt::ActiveWindowFocusReason);
     }
 
-    void handleDaemonStatus(const QString &state) {
-        if (state == QStringLiteral("matched")) {
+    void handleDaemonStatus(const QString &state, const QString &hint) {
+        if (state == QStringLiteral("matched") || state == QStringLiteral("close")) {
+            // Disappearing immediately is the confirmation
             m_done = true;
-            m_fpWidget->setState(FingerprintWidget::State::Matched);
-            applyAuthBoxStyle(m_borderMatch);
-            QTimer::singleShot(140, qApp, &QCoreApplication::quit);
-        } else if (state == QStringLiteral("retry")) {
+            qApp->quit();
+            return;
+        }
+        if (state == QStringLiteral("arming")) {
+            if (m_fpWidget->state() != FingerprintWidget::State::Error) {
+                m_fpWidget->setState(FingerprintWidget::State::Arming);
+            }
+            return;
+        }
+        if (state == QStringLiteral("ready")) {
+            m_hasFprint = true;
+            m_fpWidget->setState(FingerprintWidget::State::Ready);
+            applyAuthBoxStyle(m_borderNormal);
+            if (!m_hintTimer.isActive()) {
+                m_pwEdit->setPlaceholderText(QStringLiteral("Password"));
+            }
+            return;
+        }
+        if (state == QStringLiteral("reading")) {
+            m_fpWidget->setState(FingerprintWidget::State::Reading);
+            return;
+        }
+        if (state == QStringLiteral("retry")) {
             m_fpWidget->setState(FingerprintWidget::State::Error);
             applyAuthBoxStyle(m_borderError);
-            QTimer::singleShot(700, this, [this]() {
-                if (!m_done) {
-                    m_fpWidget->setState(m_hasFprint ? FingerprintWidget::State::Armed : FingerprintWidget::State::Disabled);
-                    applyAuthBoxStyle(m_borderNormal);
-                }
-            });
-        } else if (state == QStringLiteral("pw_failed")) {
+            triggerShake();
+            m_pwEdit->setPlaceholderText(hint.isEmpty() ? QStringLiteral("No match — try again") : hint);
+            m_hintTimer.start(1800);
+            return;
+        }
+        if (state == QStringLiteral("pw_failed")) {
             m_pwEdit->clear();
             m_pwEdit->setEnabled(true);
             m_pwEdit->setFocus();
             applyAuthBoxStyle(m_borderError);
-            QTimer::singleShot(700, this, [this]() {
-                if (!m_done) {
-                    applyAuthBoxStyle(m_borderNormal);
-                }
-            });
-        } else if (state == QStringLiteral("close")) {
-            m_done = true;
-            qApp->quit();
+            triggerShake();
+            m_pwEdit->setPlaceholderText(QStringLiteral("Wrong password"));
+            m_hintTimer.start(1800);
+            return;
+        }
+        if (state == QStringLiteral("unavailable")) {
+            m_hasFprint = false;
+            m_hintTimer.stop();
+            applyAuthBoxStyle(m_borderNormal);
+            m_fpWidget->setState(FingerprintWidget::State::Unavailable);
+            m_pwEdit->setPlaceholderText(hint.isEmpty() ? QStringLiteral("Use password") : hint);
+            return;
         }
     }
 
@@ -544,16 +684,25 @@ private:
             .arg(m_codeBgCss, borderCss));
     }
 
+    void triggerShake() {
+        m_shakeStep = -1;
+        m_shakeTimer.start();
+    }
+
     bool m_hasFprint = true;
     bool m_done = false;
+    int m_shakeStep = 0;
     QString m_borderNormal;
     QString m_borderError;
-    QString m_borderMatch;
     QString m_codeBgCss;
     QFrame *m_card = nullptr;
+    QWidget *m_shakeWrap = nullptr;
+    QHBoxLayout *m_shakeLayout = nullptr;
     QFrame *m_authBox = nullptr;
     QLineEdit *m_pwEdit = nullptr;
     FingerprintWidget *m_fpWidget = nullptr;
+    QTimer m_shakeTimer;
+    QTimer m_hintTimer;
 };
 
 } // namespace
@@ -619,7 +768,9 @@ int main(int argc, char **argv) {
             if (d.isObject()) {
                 const QJsonObject o = d.object();
                 if (o.value(QStringLiteral("type")).toString() == QStringLiteral("status")) {
-                    hud.handleDaemonStatus(o.value(QStringLiteral("state")).toString());
+                    hud.handleDaemonStatus(
+                        o.value(QStringLiteral("state")).toString(),
+                        o.value(QStringLiteral("hint")).toString());
                 }
             }
         }

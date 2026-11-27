@@ -8,9 +8,12 @@ fi
 
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
-if [[ ! -x "${ROOT_DIR}/build/asudo-prompt" || "${ROOT_DIR}/prompt/asudo_prompt.cpp" -nt "${ROOT_DIR}/build/asudo-prompt" ]]; then
-  echo "Building asudo-prompt (Qt6 + LayerShellQt)..."
-  make -C "${ROOT_DIR}" build/asudo-prompt
+if [[ ! -x "${ROOT_DIR}/build/asudo-prompt" \
+   || "${ROOT_DIR}/prompt/asudo_prompt.cpp" -nt "${ROOT_DIR}/build/asudo-prompt" \
+   || ! -x "${ROOT_DIR}/build/asudo-fprint" \
+   || "${ROOT_DIR}/prompt/asudo_fprint.cpp" -nt "${ROOT_DIR}/build/asudo-fprint" ]]; then
+  echo "Building asudo-prompt and asudo-fprint..."
+  make -C "${ROOT_DIR}" all
 fi
 
 echo "Installing asudo library to /usr/local/lib/asudo..."
@@ -23,6 +26,7 @@ install -d -m 0755 /usr/local/bin /usr/local/libexec
 install -m 0755 "${ROOT_DIR}/bin/asudo" /usr/local/bin/asudo
 install -m 0755 "${ROOT_DIR}/bin/asudo-daemon" /usr/local/libexec/asudo-daemon
 install -m 0755 "${ROOT_DIR}/build/asudo-prompt" /usr/local/libexec/asudo-prompt
+install -m 0755 "${ROOT_DIR}/build/asudo-fprint" /usr/local/libexec/asudo-fprint
 
 echo "Installing Polkit policy..."
 install -d -m 0755 /usr/share/polkit-1/actions

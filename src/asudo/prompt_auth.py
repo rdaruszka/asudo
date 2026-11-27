@@ -22,6 +22,7 @@ from .scope import CallerScope, read_proc_info, walk_ancestry
 LOG = logging.getLogger("asudo.prompt_auth")
 
 DEFAULT_PROMPT_BIN = "/usr/local/libexec/asudo-prompt"
+DEFAULT_FPRINT_BIN = "/usr/local/libexec/asudo-fprint"
 
 
 def find_wayland_env(uid: int, caller_pid: int) -> dict[str, str] | None:
@@ -143,6 +144,7 @@ class NativePromptAuthorizer:
     def __init__(
         self,
         prompt_bin: str | None = None,
+        fprint_helper_bin: str | None = None,
         fprintd_verify_bin: str | None = None,
         timeout: int = DEFAULT_AUTH_TIMEOUT,
         fallback: Authorizer | None = None,
@@ -152,6 +154,11 @@ class NativePromptAuthorizer:
         fprint_checker: Callable[[str], bool] = has_enrolled_fingerprint,
     ) -> None:
         self.prompt_bin = prompt_bin or os.environ.get("ASUDO_PROMPT_BIN", DEFAULT_PROMPT_BIN)
+        self.fprint_helper_bin = (
+            fprint_helper_bin
+            if fprint_helper_bin is not None
+            else os.environ.get("ASUDO_FPRINT_BIN", DEFAULT_FPRINT_BIN)
+        )
         self.fprintd_verify_bin = fprintd_verify_bin or shutil.which("fprintd-verify")
         self.timeout = timeout
         self.fallback: Authorizer = fallback or PolkitAuthorizer(timeout=timeout)
@@ -188,7 +195,12 @@ class NativePromptAuthorizer:
             with self._cancel_lock:
                 self._active_cancels[cancellation_id] = cancel_evt
 
-        fprint_enabled = bool(self.fprintd_verify_bin) and self._has_fprint(scope.username)
+        use_dbus_helper = bool(
+            self.fprint_helper_bin
+            and os.path.isfile(self.fprint_helper_bin)
+            and os.access(self.fprint_helper_bin, os.X_OK)
+        )
+        fprint_enabled = (use_dbus_helper or bool(self.fprintd_verify_bin)) and self._has_fprint(scope.username)
         done_evt = threading.Event()
         result = {"authorized": False}
         fprint_proc_box: dict[str, subprocess.Popen[bytes] | None] = {"proc": None}
@@ -228,7 +240,81 @@ class NativePromptAuthorizer:
                 fprint_proc_box["proc"] = None
             _kill_proc(proc)
 
-        def _fprint_worker() -> None:
+        def _fprint_dbus_worker() -> None:
+            assert self.fprint_helper_bin is not None
+            try:
+                fp = subprocess.Popen(
+                    [self.fprint_helper_bin, scope.username, "5"],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.DEVNULL,
+                    start_new_session=True,
+                )
+            except OSError:
+                _send_prompt_json(prompt_proc, {"type": "status", "state": "unavailable", "hint": "Use password"})
+                return
+
+            with fprint_lock:
+                if done_evt.is_set() or cancel_evt.is_set():
+                    _kill_proc(fp)
+                    return
+                fprint_proc_box["proc"] = fp
+
+            matched = False
+            assert fp.stdout is not None
+            try:
+                for raw_line in fp.stdout:
+                    if done_evt.is_set() or cancel_evt.is_set():
+                        break
+                    try:
+                        evt = json.loads(raw_line.decode("utf-8"))
+                    except (UnicodeDecodeError, json.JSONDecodeError):
+                        continue
+                    if not isinstance(evt, dict):
+                        continue
+                    etype = evt.get("type")
+                    if etype == "state":
+                        st = evt.get("state")
+                        if st in ("arming", "ready", "reading"):
+                            _send_prompt_json(prompt_proc, {"type": "status", "state": st})
+                    elif etype == "failed":
+                        hint = str(evt.get("hint") or "No match")
+                        if evt.get("finger_present"):
+                            hint = f"{hint} — lift & try again"
+                        else:
+                            hint = f"{hint} — try again"
+                        _send_prompt_json(prompt_proc, {"type": "status", "state": "retry", "hint": hint})
+                    elif etype == "unavailable":
+                        reason_code = str(evt.get("reason") or "")
+                        if reason_code == "busy":
+                            hint = "Sensor busy — use password"
+                        elif reason_code == "max_retries":
+                            hint = "Too many tries — use password"
+                        else:
+                            hint = "Use password"
+                        _send_prompt_json(prompt_proc, {"type": "status", "state": "unavailable", "hint": hint})
+                    elif etype == "matched":
+                        matched = True
+            except OSError:
+                pass
+
+            rc = fp.wait()
+            try:
+                fp.stdout.close()
+            except OSError:
+                pass
+            with fprint_lock:
+                if fprint_proc_box["proc"] is fp:
+                    fprint_proc_box["proc"] = None
+
+            if done_evt.is_set() or cancel_evt.is_set():
+                return
+            if rc == 0 and matched:
+                result["authorized"] = True
+                _send_prompt_json(prompt_proc, {"type": "status", "state": "matched"})
+                done_evt.set()
+
+        def _fprint_cli_worker() -> None:
             assert self.fprintd_verify_bin is not None
             stdbuf = shutil.which("stdbuf")
             cmd = [self.fprintd_verify_bin, "-f", "any", scope.username]
@@ -254,6 +340,7 @@ class NativePromptAuthorizer:
                         return
                     fprint_proc_box["proc"] = fp
 
+                _send_prompt_json(prompt_proc, {"type": "status", "state": "ready"})
                 matched = False
                 assert fp.stdout is not None
                 try:
@@ -264,7 +351,10 @@ class NativePromptAuthorizer:
                         if "verify-match" in line:
                             matched = True
                         elif "verify-retry" in line or "verify-swipe" in line or "verify-no-match" in line:
-                            _send_prompt_json(prompt_proc, {"type": "status", "state": "retry"})
+                            _send_prompt_json(
+                                prompt_proc,
+                                {"type": "status", "state": "retry", "hint": "No match — try again"},
+                            )
                 except OSError:
                     pass
 
@@ -284,9 +374,12 @@ class NativePromptAuthorizer:
                     _send_prompt_json(prompt_proc, {"type": "status", "state": "matched"})
                     done_evt.set()
                     return
-                # Small pause before re-arming sensor after no-match
                 if done_evt.wait(0.25):
                     return
+            _send_prompt_json(
+                prompt_proc,
+                {"type": "status", "state": "unavailable", "hint": "Too many tries — use password"},
+            )
 
         def _prompt_reader() -> None:
             assert prompt_proc.stdout is not None
@@ -322,7 +415,8 @@ class NativePromptAuthorizer:
 
         fp_thread: threading.Thread | None = None
         if fprint_enabled:
-            fp_thread = threading.Thread(target=_fprint_worker, daemon=True)
+            worker_fn = _fprint_dbus_worker if use_dbus_helper else _fprint_cli_worker
+            fp_thread = threading.Thread(target=worker_fn, daemon=True)
             fp_thread.start()
 
         reader_thread = threading.Thread(target=_prompt_reader, daemon=True)
