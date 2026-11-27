@@ -23,6 +23,18 @@ class Authorizer(Protocol):
     def cancel(self, cancellation_id: str) -> None: ...
 
 
+def build_polkit_message(agent_label: str, command_display: str, reason: str) -> str:
+    """Format a compact, scannable Polkit prompt message."""
+    lines = [
+        sanitize_display(agent_label, max_len=100),
+        f"Command: {sanitize_display(command_display, max_len=240)}",
+    ]
+    clean_reason = sanitize_display(reason, max_len=160)
+    if clean_reason:
+        lines.append(f"Reason: {clean_reason}")
+    return "\n".join(lines)
+
+
 class PolkitAuthorizer:
     """Requests interactive admin authorization via org.freedesktop.PolicyKit1."""
 
@@ -69,13 +81,11 @@ class PolkitAuthorizer:
                 ),
             )
 
+            message = build_polkit_message(scope.label, command_display, reason)
+            # Use polkit.message so polkitd passes the full multi-line prompt verbatim
+            # without XML multi-line truncation or extra detail-key noise in the agent UI.
             details = dbus.Dictionary(
-                {
-                    "agent": sanitize_display(scope.label, max_len=100),
-                    "command": sanitize_display(command_display, max_len=240),
-                    "cwd": sanitize_display(cwd or "/", max_len=160),
-                    "reason": sanitize_display(reason or "(none)", max_len=160),
-                },
+                {"polkit.message": message},
                 signature="ss",
             )
 
@@ -87,8 +97,7 @@ class PolkitAuthorizer:
                 cancellation_id or "",
                 timeout=self.timeout,
             )
-            is_authorized = bool(result[0])
-            return is_authorized
+            return bool(result[0])
         finally:
             bus.close()
 

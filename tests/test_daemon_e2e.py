@@ -10,6 +10,7 @@ from asudo.cli import main as cli_main
 from asudo.cli import parse_cli_args
 from asudo.daemon import AsudoDaemon
 from asudo.leases import LeaseStore
+from asudo.polkit_auth import build_polkit_message
 from asudo.runner import build_root_env
 from asudo.scope import CallerScope, PeerCreds, ScopeKey
 
@@ -50,6 +51,12 @@ class TestCliAndEnv(unittest.TestCase):
         args, cmd = parse_cli_args(["--once", "--", "ls", "-la"])
         self.assertTrue(args.once)
         self.assertEqual(cmd, ["ls", "-la"])
+
+    def test_build_polkit_message(self) -> None:
+        msg = build_polkit_message("My Thread", "systemctl restart nginx", "Apply config")
+        self.assertEqual(msg, "My Thread\nCommand: systemctl restart nginx\nReason: Apply config")
+        msg_no_reason = build_polkit_message("My Thread", "id", "")
+        self.assertEqual(msg_no_reason, "My Thread\nCommand: id")
 
     def test_build_root_env_strips_unsafe_vars(self) -> None:
         scope = CallerScope(
