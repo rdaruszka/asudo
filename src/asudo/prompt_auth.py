@@ -261,6 +261,10 @@ class NativePromptAuthorizer:
                     pass
 
                 rc = fp.wait()
+                try:
+                    fp.stdout.close()
+                except OSError:
+                    pass
                 with fprint_lock:
                     if fprint_proc_box["proc"] is fp:
                         fprint_proc_box["proc"] = None
@@ -335,6 +339,12 @@ class NativePromptAuthorizer:
             if fp_thread is not None:
                 fp_thread.join(timeout=1.0)
             reader_thread.join(timeout=1.0)
+            for pipe in (prompt_proc.stdin, prompt_proc.stdout):
+                if pipe is not None:
+                    try:
+                        pipe.close()
+                    except OSError:
+                        pass
             if cancellation_id:
                 with self._cancel_lock:
                     self._active_cancels.pop(cancellation_id, None)
