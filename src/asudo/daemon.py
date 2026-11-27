@@ -1,0 +1,412 @@
+"""asudo root broker daemon."""
+
+from __future__ import annotations
+
+import argparse
+import logging
+import os
+import select
+import signal
+import socket
+import sys
+import threading
+import time
+import uuid
+from typing import Any, Callable
+
+from . import (
+    DEFAULT_AUTH_TIMEOUT,
+    DEFAULT_IDLE_TIMEOUT,
+    DEFAULT_LEASE_TTL,
+    DEFAULT_MAX_LEASE_TTL,
+    DEFAULT_SOCKET_PATH,
+    POLKIT_ACTION_ID,
+)
+from .leases import LeaseStore
+from .notify import DesktopNotifier, Notifier
+from .polkit_auth import Authorizer, PolkitAuthorizer
+from .protocol import ProtocolError, format_command, recv_message, send_message
+from .runner import build_root_env, run_command_streaming
+from .scope import CallerScope, PeerCreds, ScopeKey, get_peer_creds, resolve_scope
+
+LOG = logging.getLogger("asudo.daemon")
+SD_LISTEN_FDS_START = 3
+
+
+class AsudoDaemon:
+    def __init__(
+        self,
+        socket_path: str = DEFAULT_SOCKET_PATH,
+        lease_ttl: int = DEFAULT_LEASE_TTL,
+        max_lease_ttl: int = DEFAULT_MAX_LEASE_TTL,
+        idle_timeout: int = DEFAULT_IDLE_TIMEOUT,
+        authorizer: Authorizer | None = None,
+        notifier: Notifier | None = None,
+        leases: LeaseStore | None = None,
+        scope_resolver: Callable[[PeerCreds, str], CallerScope] = resolve_scope,
+        peer_creds_fn: Callable[[socket.socket], PeerCreds] = get_peer_creds,
+    ) -> None:
+        self.socket_path = socket_path
+        self.idle_timeout = idle_timeout
+        self.authorizer: Authorizer = authorizer or PolkitAuthorizer(
+            action_id=POLKIT_ACTION_ID,
+            timeout=DEFAULT_AUTH_TIMEOUT,
+        )
+        self.notifier: Notifier = notifier or DesktopNotifier()
+        self.leases = leases or LeaseStore(ttl=lease_ttl, max_ttl=max_lease_ttl)
+        self._resolve_scope = scope_resolver
+        self._get_peer_creds = peer_creds_fn
+
+        self._stop_event = threading.Event()
+        self._active_lock = threading.Lock()
+        self._active_clients = 0
+        self._last_activity = time.monotonic()
+
+        self._scope_locks_guard = threading.Lock()
+        self._scope_locks: dict[ScopeKey, threading.Lock] = {}
+
+    def _scope_lock(self, key: ScopeKey) -> threading.Lock:
+        with self._scope_locks_guard:
+            lock = self._scope_locks.get(key)
+            if lock is None:
+                lock = threading.Lock()
+                self._scope_locks[key] = lock
+            return lock
+
+    def _acquire_listen_socket(self) -> tuple[socket.socket, bool]:
+        """Return (listening_socket, from_systemd)."""
+        listen_pid = os.environ.get("LISTEN_PID")
+        listen_fds = os.environ.get("LISTEN_FDS")
+        if listen_pid and listen_fds:
+            try:
+                if int(listen_pid) == os.getpid() and int(listen_fds) >= 1:
+                    sock = socket.fromfd(SD_LISTEN_FDS_START, socket.AF_UNIX, socket.SOCK_STREAM)
+                    LOG.info("Using systemd socket activation on fd %d", SD_LISTEN_FDS_START)
+                    return sock, True
+            except ValueError:
+                pass
+
+        sock_dir = os.path.dirname(self.socket_path)
+        if sock_dir:
+            os.makedirs(sock_dir, mode=0o755, exist_ok=True)
+        if os.path.exists(self.socket_path):
+            os.unlink(self.socket_path)
+        sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+        sock.bind(self.socket_path)
+        os.chmod(self.socket_path, 0o666)
+        sock.listen(64)
+        LOG.info("Listening on %s", self.socket_path)
+        return sock, False
+
+    def stop(self) -> None:
+        self._stop_event.set()
+
+    def serve_forever(self) -> None:
+        sock, from_systemd = self._acquire_listen_socket()
+        sock.settimeout(1.0)
+        try:
+            while not self._stop_event.is_set():
+                try:
+                    conn, _ = sock.accept()
+                except socket.timeout:
+                    if self._should_idle_exit():
+                        LOG.info("Idle with no active leases; exiting cleanly")
+                        break
+                    continue
+                except OSError:
+                    if self._stop_event.is_set():
+                        break
+                    raise
+
+                with self._active_lock:
+                    self._active_clients += 1
+                    self._last_activity = time.monotonic()
+
+                thread = threading.Thread(
+                    target=self._client_wrapper,
+                    args=(conn,),
+                    daemon=True,
+                )
+                thread.start()
+        finally:
+            sock.close()
+            if not from_systemd and os.path.exists(self.socket_path):
+                try:
+                    os.unlink(self.socket_path)
+                except OSError:
+                    pass
+
+    def _should_idle_exit(self) -> bool:
+        if self.idle_timeout <= 0:
+            return False
+        with self._active_lock:
+            if self._active_clients > 0:
+                return False
+            idle_for = time.monotonic() - self._last_activity
+        if idle_for < self.idle_timeout:
+            return False
+        return self.leases.active_count() == 0
+
+    def _client_wrapper(self, conn: socket.socket) -> None:
+        try:
+            self._handle_client(conn)
+        except Exception:
+            LOG.exception("Unhandled error handling client")
+        finally:
+            try:
+                conn.close()
+            except OSError:
+                pass
+            with self._active_lock:
+                self._active_clients -= 1
+                self._last_activity = time.monotonic()
+
+    def _authorize_with_disconnect_watch(
+        self,
+        conn: socket.socket,
+        scope: CallerScope,
+        cmd_display: str,
+        cwd: str,
+        reason: str,
+    ) -> bool:
+        cancel_id = f"asudo-{uuid.uuid4().hex}"
+        auth_done = threading.Event()
+        client_disconnected = threading.Event()
+
+        def _watch() -> None:
+            while not auth_done.is_set():
+                try:
+                    readable, _, _ = select.select([conn], [], [], 0.2)
+                except (OSError, ValueError):
+                    client_disconnected.set()
+                    self.authorizer.cancel(cancel_id)
+                    return
+                if readable:
+                    try:
+                        peek = conn.recv(1, socket.MSG_PEEK)
+                    except OSError:
+                        peek = b""
+                    if not peek:
+                        client_disconnected.set()
+                        self.authorizer.cancel(cancel_id)
+                        return
+
+        watcher = threading.Thread(target=_watch, daemon=True)
+        watcher.start()
+        try:
+            authorized = self.authorizer.authorize(
+                scope=scope,
+                command_display=cmd_display,
+                cwd=cwd,
+                reason=reason,
+                cancellation_id=cancel_id,
+            )
+            return authorized and not client_disconnected.is_set()
+        finally:
+            auth_done.set()
+            watcher.join(timeout=1.0)
+
+    def _handle_client(self, conn: socket.socket) -> None:
+        creds = self._get_peer_creds(conn)
+        stream = conn.makefile("rb")
+        try:
+            req = recv_message(stream)
+        except ProtocolError as exc:
+            send_message(conn, {"type": "error", "message": str(exc), "code": 2})
+            return
+        if req is None:
+            return
+
+        op = req.get("op", "exec")
+        cwd = req.get("cwd") if isinstance(req.get("cwd"), str) else "/"
+
+        try:
+            scope = self._resolve_scope(creds, cwd)
+        except Exception as exc:
+            send_message(conn, {"type": "error", "message": f"Scope resolution failed: {exc}", "code": 1})
+            return
+
+        if op == "status":
+            info = self.leases.status(scope.key)
+            info["scope"] = scope.label
+            info["anchor_pid"] = scope.key.anchor_pid
+            if scope.key.thread_id:
+                info["thread_id"] = scope.key.thread_id
+            send_message(conn, {"type": "status", **info})
+            return
+
+        if op == "revoke":
+            revoked = self.leases.revoke(scope.key)
+            LOG.info("revoke uid=%d scope=%r revoked=%s", creds.uid, scope.label, revoked)
+            send_message(conn, {"type": "revoked", "count": 1 if revoked else 0, "scope": scope.label})
+            return
+
+        if op == "revoke-all":
+            count = self.leases.revoke_all_for_uid(creds.uid)
+            LOG.info("revoke-all uid=%d count=%d", creds.uid, count)
+            send_message(conn, {"type": "revoked", "count": count, "scope": "all"})
+            return
+
+        if op != "exec":
+            send_message(conn, {"type": "error", "message": f"Unknown operation: {op}", "code": 2})
+            return
+
+        argv = req.get("argv")
+        if not isinstance(argv, list) or not argv or not all(isinstance(a, str) for a in argv):
+            send_message(conn, {"type": "error", "message": "argv must be a non-empty list of strings", "code": 2})
+            return
+        if not argv[0]:
+            send_message(conn, {"type": "error", "message": "Command executable cannot be empty", "code": 2})
+            return
+
+        if not os.path.isdir(cwd):
+            send_message(conn, {"type": "error", "message": f"Working directory does not exist: {cwd}", "code": 2})
+            return
+
+        reason = req.get("reason") if isinstance(req.get("reason"), str) else ""
+        once = bool(req.get("once", False))
+        raw_ttl = req.get("ttl")
+        ttl_override = int(raw_ttl) if isinstance(raw_ttl, int) and raw_ttl > 0 else None
+        client_env = req.get("env") if isinstance(req.get("env"), dict) else {}
+
+        cmd_display = format_command(argv)
+
+        # Serialize auth checks per agent scope so parallel first-run commands don't spawn duplicate popups
+        cached = False
+        lease_remaining = 0.0
+        with self._scope_lock(scope.key):
+            if not once:
+                remaining = self.leases.check_and_touch(scope.key)
+                if remaining is not None:
+                    cached = True
+                    lease_remaining = remaining
+
+            if not cached:
+                try:
+                    send_message(conn, {"type": "auth_required", "scope": scope.label})
+                except OSError:
+                    return
+                try:
+                    authorized = self._authorize_with_disconnect_watch(
+                        conn=conn,
+                        scope=scope,
+                        cmd_display=cmd_display,
+                        cwd=cwd,
+                        reason=reason,
+                    )
+                except Exception as exc:
+                    LOG.warning("Polkit error uid=%d scope=%r: %s", creds.uid, scope.label, exc)
+                    try:
+                        send_message(conn, {"type": "error", "message": f"Authorization error: {exc}", "code": 1})
+                    except OSError:
+                        pass
+                    return
+
+                if not authorized:
+                    LOG.info("DENIED uid=%d scope=%r cmd=%r reason=%r", creds.uid, scope.label, cmd_display, reason)
+                    try:
+                        send_message(conn, {"type": "error", "message": "Authorization denied", "code": 1})
+                    except OSError:
+                        pass
+                    return
+
+                if not once:
+                    lease_remaining = self.leases.grant(scope.key, scope.label, ttl_override=ttl_override)
+
+        if cached:
+            self.notifier.notify_cached_exec(
+                uid=creds.uid,
+                gid=creds.gid,
+                agent_label=scope.label,
+                command_display=cmd_display,
+                remaining_seconds=lease_remaining,
+            )
+
+        LOG.info(
+            "EXEC uid=%d scope=%r cached=%s once=%s cwd=%r cmd=%r reason=%r",
+            creds.uid,
+            scope.label,
+            cached,
+            once,
+            cwd,
+            cmd_display,
+            reason,
+        )
+
+        try:
+            send_message(
+                conn,
+                {
+                    "type": "started",
+                    "cached": cached,
+                    "lease_remaining": round(lease_remaining, 1),
+                    "scope": scope.label,
+                },
+            )
+        except OSError:
+            return
+
+        env = build_root_env(client_env, scope)
+        try:
+            exit_code = run_command_streaming(
+                argv=argv,
+                cwd=cwd,
+                env=env,
+                send_fn=lambda m: send_message(conn, m),
+                recv_fn=lambda: recv_message(stream),
+            )
+        except FileNotFoundError:
+            send_message(conn, {"type": "error", "message": f"Command not found: {argv[0]}", "code": 127})
+            return
+        except PermissionError as exc:
+            send_message(conn, {"type": "error", "message": f"Permission denied: {exc}", "code": 126})
+            return
+        except OSError as exc:
+            send_message(conn, {"type": "error", "message": f"Execution failed: {exc}", "code": 1})
+            return
+
+        LOG.info("DONE uid=%d scope=%r exit=%d cmd=%r", creds.uid, scope.label, exit_code, cmd_display)
+        try:
+            send_message(conn, {"type": "exit", "code": exit_code})
+        except OSError:
+            pass
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="asudo root privilege broker daemon")
+    parser.add_argument("--socket", default=os.environ.get("ASUDO_SOCKET", DEFAULT_SOCKET_PATH))
+    parser.add_argument("--lease-ttl", type=int, default=int(os.environ.get("ASUDO_LEASE_TTL", DEFAULT_LEASE_TTL)))
+    parser.add_argument(
+        "--max-lease-ttl",
+        type=int,
+        default=int(os.environ.get("ASUDO_MAX_LEASE_TTL", DEFAULT_MAX_LEASE_TTL)),
+    )
+    parser.add_argument(
+        "--idle-timeout",
+        type=int,
+        default=int(os.environ.get("ASUDO_IDLE_TIMEOUT", DEFAULT_IDLE_TIMEOUT)),
+    )
+    parser.add_argument("--verbose", action="store_true")
+    args = parser.parse_args(argv)
+
+    logging.basicConfig(
+        level=logging.DEBUG if args.verbose else logging.INFO,
+        format="%(levelname)s %(message)s",
+        stream=sys.stderr,
+    )
+
+    daemon = AsudoDaemon(
+        socket_path=args.socket,
+        lease_ttl=args.lease_ttl,
+        max_lease_ttl=args.max_lease_ttl,
+        idle_timeout=args.idle_timeout,
+    )
+
+    def _on_signal(_signum: int, _frame: Any) -> None:
+        daemon.stop()
+
+    signal.signal(signal.SIGTERM, _on_signal)
+    signal.signal(signal.SIGINT, _on_signal)
+
+    daemon.serve_forever()
+    return 0

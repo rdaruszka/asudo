@@ -1,0 +1,20 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE policyconfig PUBLIC
+ "-//freedesktop//DTD PolicyKit Policy Configuration 1.0//EN"
+ "http://www.freedesktop.org/standards/PolicyKit/1/policyconfig.dtd">
+<policyconfig>
+  <vendor>asudo</vendor>
+  <vendor_url>https://github.com/local/asudo</vendor_url>
+  <action id="local.asudo.exec">
+    <description>Run a command as root on behalf of an agent</description>
+    <message>Agent $(agent) wants to run as root:
+$(command)
+Directory: $(cwd)
+Reason: $(reason)</message>
+    <defaults>
+      <allow_any>auth_admin</allow_any>
+      <allow_inactive>auth_admin</allow_inactive>
+      <allow_active>auth_admin</allow_active>
+    </defaults>
+  </action>
+</policyconfig>
