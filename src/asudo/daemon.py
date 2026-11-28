@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import base64
+import ctypes
 import logging
 import os
 import select
@@ -35,6 +36,15 @@ LOG = logging.getLogger("asudo.daemon")
 SD_LISTEN_FDS_START = 3
 MAX_PREFETCH_BYTES = 65536
 MAX_PREVIEW_CHARS = 16384
+PR_SET_DUMPABLE = 4
+
+
+def disable_core_dumps() -> None:
+    """Mark the daemon non-dumpable so passwords it handles cannot leak via cores or ptrace."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    if libc.prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0:
+        err = ctypes.get_errno()
+        raise OSError(err, os.strerror(err))
 
 
 def build_stdin_preview(data: bytes, stdin_eof: bool) -> dict[str, object] | None:
@@ -420,6 +430,7 @@ class AsudoDaemon:
 
 
 def main(argv: list[str] | None = None) -> int:
+    disable_core_dumps()
     parser = argparse.ArgumentParser(description="asudo root privilege broker daemon")
     parser.add_argument("--socket", default=os.environ.get("ASUDO_SOCKET", DEFAULT_SOCKET_PATH))
     parser.add_argument("--lease-ttl", type=int, default=int(os.environ.get("ASUDO_LEASE_TTL", DEFAULT_LEASE_TTL)))

@@ -1,5 +1,8 @@
 CXX ?= g++
 CXXFLAGS ?= -O2 -std=c++20 -fPIC -Wall -Wextra
+# -fPIE comes first so the -fPIC Qt requires still wins at compile time; -pie makes the link a PIE.
+HARDEN_CXXFLAGS := -fPIE -fstack-protector-strong -D_FORTIFY_SOURCE=2
+HARDEN_LDFLAGS := -pie -Wl,-z,relro,-z,now
 MOC := $(shell pkg-config --variable=libexecdir Qt6Core)/moc
 QT_WIDGET_CFLAGS := $(shell pkg-config --cflags Qt6Widgets Qt6Gui Qt6Core)
 QT_WIDGET_LIBS := $(shell pkg-config --libs Qt6Widgets Qt6Gui Qt6Core) -lLayerShellQtInterface
@@ -10,17 +13,17 @@ QT_DBUS_LIBS := $(shell pkg-config --libs Qt6DBus Qt6Core)
 
 all: build/asudo-prompt build/asudo-fprint
 
-build/asudo-prompt: prompt/asudo_prompt.cpp
+build/asudo-prompt: prompt/asudo_prompt.cpp Makefile
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(QT_WIDGET_CFLAGS) $< -o $@ $(QT_WIDGET_LIBS)
+	$(CXX) $(HARDEN_CXXFLAGS) $(CXXFLAGS) $(QT_WIDGET_CFLAGS) $< -o $@ $(QT_WIDGET_LIBS) $(HARDEN_LDFLAGS)
 
 build/asudo_fprint.moc: prompt/asudo_fprint.cpp
 	@mkdir -p build
 	$(MOC) $< -o $@
 
-build/asudo-fprint: prompt/asudo_fprint.cpp build/asudo_fprint.moc
+build/asudo-fprint: prompt/asudo_fprint.cpp build/asudo_fprint.moc Makefile
 	@mkdir -p build
-	$(CXX) $(CXXFLAGS) $(QT_DBUS_CFLAGS) -Ibuild $< -o $@ $(QT_DBUS_LIBS)
+	$(CXX) $(HARDEN_CXXFLAGS) $(CXXFLAGS) $(QT_DBUS_CFLAGS) -Ibuild $< -o $@ $(QT_DBUS_LIBS) $(HARDEN_LDFLAGS)
 
 test:
 	PYTHONPATH=src python3 -m unittest discover -s tests -v
