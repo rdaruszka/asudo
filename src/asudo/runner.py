@@ -123,6 +123,30 @@ class ProcessGroup:
         if self._pidfd is not None:
             os.close(self._pidfd)
 
+    @staticmethod
+    def _has_other_live_pgid_members(pgid: int, leader_pid: int) -> bool:
+        """Return True if any non-zombie process other than leader_pid is in pgid."""
+        try:
+            entries = os.listdir("/proc")
+        except OSError:
+            return False
+        for entry in entries:
+            if not entry.isdigit():
+                continue
+            pid = int(entry)
+            if pid == leader_pid:
+                continue
+            try:
+                with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+                    stat_text = f.read()
+                rparen = stat_text.rindex(")")
+                fields = stat_text[rparen + 2 :].split()
+                if len(fields) >= 3 and fields[0] not in ("Z", "X") and int(fields[2]) == pgid:
+                    return True
+            except (OSError, ValueError):
+                continue
+        return False
+
     def terminate(self, grace: float = 2.0) -> None:
         with self._lock:
             # Concurrent callers wait for the in-flight sequence instead of racing it.
@@ -131,10 +155,18 @@ class ProcessGroup:
                 return
             self._terminating = True
         try:
+            deadline = time.monotonic() + grace
             self.signal(signal.SIGTERM)
             # Wait for the leader without reaping it: while it is unreaped its PGID
             # stays reserved, so SIGKILL still reaches descendants that outlived it.
-            self._wait_exited(grace)
+            leader_exited = self._wait_exited(grace)
+            if leader_exited:
+                # If the leader (e.g. sh -c) exited quickly, give any surviving group
+                # descendants the remainder of the SIGTERM grace period before SIGKILL.
+                while time.monotonic() < deadline and self._has_other_live_pgid_members(
+                    self.proc.pid, self.proc.pid
+                ):
+                    time.sleep(min(0.05, max(0.0, deadline - time.monotonic())))
             self.signal(signal.SIGKILL)
         finally:
             with self._lock:
@@ -260,8 +292,13 @@ def run_command_streaming(
             key.fileobj.close()  # type: ignore[union-attr]
         sel.close()
 
-    returncode = group.reap()
-    assert returncode is not None
+    if disconnected.is_set():
+        returncode = group.reap(timeout=2.0)
+        if returncode is None:
+            return 130
+    else:
+        returncode = group.reap()
+        assert returncode is not None
     if returncode < 0:
         return 128 + (-returncode)
     return returncode

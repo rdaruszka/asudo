@@ -176,7 +176,10 @@ def resolve_root_thread_title(
                 proc.kill()
             except OSError:
                 pass
-            proc.wait()
+            try:
+                proc.wait(timeout=0.5)
+            except subprocess.TimeoutExpired:
+                pass
         proc.stdout.close()
 
     try:

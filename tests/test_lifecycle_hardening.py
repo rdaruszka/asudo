@@ -262,6 +262,40 @@ class TestRunnerDisconnectCleanup(unittest.TestCase):
                 proc.kill()
                 proc.wait()
 
+    def test_terminate_preserves_sigterm_grace_for_descendants_when_leader_exits_fast(self) -> None:
+        # When a wrapper leader (e.g. sh -c) exits immediately on SIGTERM,
+        # surviving descendants must still get the remaining grace period before SIGKILL.
+        with tempfile.TemporaryDirectory() as td:
+            marker = os.path.join(td, "cleaned")
+            script = (
+                f'python3 -c \'import signal, sys, time; '
+                f'signal.signal(signal.SIGTERM, lambda *_: (time.sleep(0.25), open("{marker}", "w").write("ok"), sys.exit(0))); '
+                f'print("ready", flush=True); time.sleep(30)\' & wait'
+            )
+            ready = threading.Event()
+
+            def send_fn(msg):
+                if msg.get("type") == "stdout" and b"ready" in base64.b64decode(msg["data"]):
+                    ready.set()
+
+            def recv_fn():
+                ready.wait(timeout=5.0)
+                return None
+
+            run_command_streaming(
+                ["/bin/sh", "-c", script],
+                "/",
+                {"PATH": os.environ.get("PATH", "/usr/bin:/bin")},
+                send_fn,
+                recv_fn,
+                initial_stdin_eof=True,
+            )
+            self.assertTrue(ready.is_set(), "child did not start")
+            self.assertTrue(
+                os.path.exists(marker),
+                "descendant was SIGKILLed before completing SIGTERM cleanup within grace period",
+            )
+
     def test_concurrent_reap_does_not_preempt_terminate_sigkill(self) -> None:
         # R2: the client vanishes, terminate() SIGTERMs the group; the leader
         # dies (closing stdout) so the streaming thread proceeds to reap() while
