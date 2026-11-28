@@ -5,6 +5,7 @@ from __future__ import annotations
 import os
 import shutil
 import subprocess
+import threading
 from typing import Protocol
 
 from .protocol import format_duration, sanitize_display
@@ -58,7 +59,7 @@ class DesktopNotifier:
                 os.setuid(uid)
 
         try:
-            subprocess.Popen(
+            proc = subprocess.Popen(
                 [
                     self._binary,
                     "--app-name=asudo",
@@ -75,4 +76,6 @@ class DesktopNotifier:
                 start_new_session=True,
             )
         except Exception:
-            pass
+            return
+        # Reap in the background so finished toasts do not linger as zombies.
+        threading.Thread(target=proc.wait, daemon=True).start()

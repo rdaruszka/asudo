@@ -117,6 +117,7 @@ class TestDaemonEndToEnd(unittest.TestCase):
             notifier=self.notifier,
             leases=LeaseStore(ttl=300, max_ttl=900, alive_check=lambda p, s: True),
             scope_resolver=fake_scope,
+            admin_check=lambda username, uid: True,
         )
         self.thread = threading.Thread(target=self.daemon.serve_forever, daemon=True)
         self.thread.start()
