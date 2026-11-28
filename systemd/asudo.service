@@ -9,6 +9,7 @@ ExecStart=/usr/local/libexec/asudo-daemon
 Environment=ASUDO_LEASE_TTL=300
 Environment=ASUDO_MAX_LEASE_TTL=900
 Environment=ASUDO_IDLE_TIMEOUT=60
+LimitCORE=0
 RuntimeDirectory=asudo
 RuntimeDirectoryPreserve=yes
 StandardOutput=journal

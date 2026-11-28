@@ -11,7 +11,9 @@ ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 if [[ ! -x "${ROOT_DIR}/build/asudo-prompt" \
    || "${ROOT_DIR}/prompt/asudo_prompt.cpp" -nt "${ROOT_DIR}/build/asudo-prompt" \
    || ! -x "${ROOT_DIR}/build/asudo-fprint" \
-   || "${ROOT_DIR}/prompt/asudo_fprint.cpp" -nt "${ROOT_DIR}/build/asudo-fprint" ]]; then
+   || "${ROOT_DIR}/prompt/asudo_fprint.cpp" -nt "${ROOT_DIR}/build/asudo-fprint" \
+   || "${ROOT_DIR}/Makefile" -nt "${ROOT_DIR}/build/asudo-prompt" \
+   || "${ROOT_DIR}/Makefile" -nt "${ROOT_DIR}/build/asudo-fprint" ]]; then
   echo "Building asudo-prompt and asudo-fprint..."
   make -C "${ROOT_DIR}" all
 fi

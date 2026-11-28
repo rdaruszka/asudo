@@ -6,9 +6,13 @@ import json
 import logging
 import os
 import pwd
+import re
 import shutil
 import signal
+import socket
+import stat
 import subprocess
+import sys
 import threading
 import time
 from typing import Callable
@@ -17,7 +21,7 @@ from . import DEFAULT_AUTH_TIMEOUT
 from .pam_auth import is_admin_user, verify_pam_password
 from .polkit_auth import Authorizer, PolkitAuthorizer
 from .protocol import sanitize_display
-from .scope import CallerScope, read_proc_info, walk_ancestry
+from .scope import CallerScope, PeerCreds, ProcInfo, get_peer_creds, parse_proc_stat, walk_ancestry
 
 LOG = logging.getLogger("asudo.prompt_auth")
 
@@ -25,70 +29,181 @@ DEFAULT_PROMPT_BIN = "/usr/local/libexec/asudo-prompt"
 DEFAULT_FPRINT_BIN = "/usr/local/libexec/asudo-fprint"
 
 
-def find_wayland_env(uid: int, caller_pid: int) -> dict[str, str] | None:
-    """Discover the caller's Wayland display and Qt theme env vars."""
-    runtime_dir = f"/run/user/{uid}"
-    if not os.path.isdir(runtime_dir):
+WAYLAND_DISPLAY_RE = re.compile(r"\Awayland-[0-9]+\Z")
+CONNECT_TIMEOUT = 2.0
+
+# Run as the target user: connects the inherited socket fd to the inherited O_PATH socket fd.
+_CONNECT_AS_USER = (
+    "import socket,sys\n"
+    "s=socket.socket(fileno=int(sys.argv[1]))\n"
+    "s.settimeout(float(sys.argv[3]))\n"
+    "s.connect('/proc/self/fd/'+sys.argv[2])\n"
+    "s.detach()\n"
+)
+
+# Executable basenames accepted as the listening end of the user's Wayland socket.
+# The binary must also be root-owned and not group/other-writable.
+TRUSTED_COMPOSITORS = frozenset({
+    "cage",
+    "cosmic-comp",
+    "gamescope",
+    "gnome-shell",
+    "Hyprland",
+    "hyprland",
+    "kwin_wayland",
+    "labwc",
+    "mutter",
+    "niri",
+    "river",
+    "sway",
+    "wayfire",
+    "weston",
+})
+
+
+def _read_proc_stat_only(pid: int) -> ProcInfo | None:
+    """Like read_proc_info but never touches /proc/<pid>/environ."""
+    try:
+        with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
+            comm, ppid, session, starttime = parse_proc_stat(f.read())
+    except (OSError, ValueError):
         return None
+    return ProcInfo(pid=pid, ppid=ppid, session=session, starttime=starttime, comm=comm, environ={})
 
-    wayland_display = ""
-    qt_theme = ""
-    xdg_config_home = ""
-    xdg_desktop = ""
-    lang = ""
 
-    # Inspect caller ancestry first for live session env
-    for proc in walk_ancestry(caller_pid, reader=read_proc_info):
-        env = proc.environ
-        if not wayland_display and env.get("WAYLAND_DISPLAY"):
-            wayland_display = env["WAYLAND_DISPLAY"]
-        if not qt_theme and env.get("QT_QPA_PLATFORMTHEME"):
-            qt_theme = env["QT_QPA_PLATFORMTHEME"]
-        if not xdg_config_home and env.get("XDG_CONFIG_HOME"):
-            xdg_config_home = env["XDG_CONFIG_HOME"]
-        if not xdg_desktop and env.get("XDG_CURRENT_DESKTOP"):
-            xdg_desktop = env["XDG_CURRENT_DESKTOP"]
-        if not lang and env.get("LANG"):
-            lang = env["LANG"]
-        if wayland_display and qt_theme and lang:
-            break
+def _is_trusted_compositor(peer: PeerCreds, uid: int, caller_pid: int) -> bool:
+    if peer.uid != uid or peer.pid <= 1 or peer.pid == caller_pid:
+        return False
+    exe_link = f"/proc/{peer.pid}/exe"
+    try:
+        exe_path = os.readlink(exe_link)
+        st = os.stat(exe_link)
+    except OSError:
+        return False
+    if exe_path.endswith(" (deleted)") or os.path.basename(exe_path) not in TRUSTED_COMPOSITORS:
+        return False
+    if not stat.S_ISREG(st.st_mode) or st.st_uid != 0 or st.st_mode & 0o022:
+        return False
+    chain = walk_ancestry(peer.pid, reader=_read_proc_stat_only)
+    # An incomplete walk (unreadable entry, loop, depth limit) cannot prove the caller is not an ancestor.
+    if not chain or chain[-1].ppid > 1:
+        return False
+    return all(proc.pid != caller_pid for proc in chain)
 
-    # Fallback: scan /run/user/<uid>/wayland-*
-    if not wayland_display:
+
+def _connect_socket_inode(sock: socket.socket, path_fd: int, uid: int) -> None:
+    """Connect sock to the socket inode behind path_fd, as uid, within CONNECT_TIMEOUT."""
+    target = f"/proc/self/fd/{path_fd}"
+    if os.geteuid() == uid:
+        sock.settimeout(CONNECT_TIMEOUT)
         try:
-            for entry in sorted(os.listdir(runtime_dir)):
-                if entry.startswith("wayland-") and not entry.endswith(".lock"):
-                    wayland_display = entry
-                    break
+            sock.connect(target)
+        finally:
+            sock.settimeout(None)
+        return
+    # Running as root: connect from a short-lived child running as the target user so the
+    # compositor sees the user's credentials. Credentials are not changed in this
+    # multi-threaded process; subprocess sets them in the child before exec.
+    gid = pwd.getpwuid(uid).pw_gid
+    try:
+        res = subprocess.run(
+            [sys.executable, "-I", "-S", "-c", _CONNECT_AS_USER, str(sock.fileno()), str(path_fd), str(CONNECT_TIMEOUT)],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            env={},
+            pass_fds=(sock.fileno(), path_fd),
+            user=uid,
+            group=gid,
+            extra_groups=[],
+            timeout=CONNECT_TIMEOUT + 3.0,
+            check=False,
+        )
+    except subprocess.TimeoutExpired as e:
+        raise OSError("connect helper timed out") from e
+    finally:
+        # The child shares the open file description; undo its non-blocking mode.
+        os.set_blocking(sock.fileno(), True)
+    if res.returncode != 0:
+        raise OSError(f"connect helper failed with status {res.returncode}")
+
+
+def _connect_verified_wayland(uid: int, caller_pid: int, runtime_dir: str) -> int | None:
+    """Return a connected fd to a verified compositor socket in runtime_dir, or None."""
+    try:
+        dir_fd = os.open(runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
+    except OSError:
+        return None
+    try:
+        dst = os.fstat(dir_fd)
+        if not stat.S_ISDIR(dst.st_mode) or dst.st_uid != uid:
+            return None
+        try:
+            names = os.listdir(dir_fd)
         except OSError:
             return None
+        candidates = sorted(
+            (n for n in names if WAYLAND_DISPLAY_RE.fullmatch(n)),
+            key=lambda n: int(n.split("-", 1)[1]),
+        )
+        for name in candidates:
+            try:
+                # O_NOFOLLOW with O_PATH opens a symlink itself, which the S_ISSOCK check rejects.
+                path_fd = os.open(name, os.O_PATH | os.O_NOFOLLOW | os.O_CLOEXEC, dir_fd=dir_fd)
+            except OSError:
+                continue
+            sock: socket.socket | None = None
+            try:
+                st = os.fstat(path_fd)
+                if not stat.S_ISSOCK(st.st_mode) or st.st_uid != uid:
+                    continue
+                sock = socket.socket(socket.AF_UNIX, socket.SOCK_STREAM)
+                # Connect to exactly the inode checked above.
+                _connect_socket_inode(sock, path_fd, uid)
+                peer = get_peer_creds(sock)
+            except (OSError, KeyError):
+                if sock is not None:
+                    sock.close()
+                continue
+            finally:
+                os.close(path_fd)
+            if not _is_trusted_compositor(peer, uid, caller_pid):
+                LOG.warning("Rejecting Wayland socket %s: untrusted peer pid=%d uid=%d", name, peer.pid, peer.uid)
+                sock.close()
+                continue
+            return sock.detach()
+        return None
+    finally:
+        os.close(dir_fd)
 
-    if not wayland_display or not os.path.exists(os.path.join(runtime_dir, wayland_display)):
+
+def find_wayland_env(uid: int, caller_pid: int) -> dict[str, str] | None:
+    """Connect to the user's verified compositor and build a fixed prompt env.
+
+    Nothing is taken from the caller's environment. The connected socket is
+    handed to the prompt through WAYLAND_SOCKET, so the prompt talks to exactly
+    the compositor verified here; the caller holds the fd lifetime.
+    """
+    runtime_dir = f"/run/user/{uid}"
+    fd = _connect_verified_wayland(uid, caller_pid, runtime_dir)
+    if fd is None:
         return None
 
     try:
-        pw = pwd.getpwuid(uid)
-        home = pw.pw_dir
+        home = pwd.getpwuid(uid).pw_dir
     except KeyError:
         home = ""
 
-    out = {
+    return {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
         "HOME": home,
-        "LANG": lang or "C.UTF-8",
+        "LANG": "C.UTF-8",
         "XDG_RUNTIME_DIR": runtime_dir,
-        "WAYLAND_DISPLAY": wayland_display,
+        "WAYLAND_SOCKET": str(fd),
         "QT_QPA_PLATFORM": "wayland",
-        "QT_QPA_PLATFORMTHEME": qt_theme or "qt6ct",
+        "QT_QPA_PLATFORMTHEME": "qt6ct",
+        "QT_ACCESSIBILITY": "0",
     }
-    if xdg_config_home:
-        out["XDG_CONFIG_HOME"] = xdg_config_home
-    if xdg_desktop:
-        out["XDG_CURRENT_DESKTOP"] = xdg_desktop
-    dbus_bus = os.path.join(runtime_dir, "bus")
-    if os.path.exists(dbus_bus):
-        out["DBUS_SESSION_BUS_ADDRESS"] = f"unix:path={dbus_bus}"
-    return out
 
 
 def has_enrolled_fingerprint(username: str, fprintd_list_bin: str | None = None) -> bool:
@@ -184,7 +299,10 @@ class NativePromptAuthorizer:
             return False
 
         wayland_env = self._find_env(scope.creds.uid, scope.creds.pid)
+        wayland_fd = int(wayland_env["WAYLAND_SOCKET"]) if wayland_env and "WAYLAND_SOCKET" in wayland_env else None
         if not wayland_env or not os.path.isfile(self.prompt_bin) or not os.access(self.prompt_bin, os.X_OK):
+            if wayland_fd is not None:
+                os.close(wayland_fd)
             LOG.info("Wayland prompt unavailable; falling back to Polkit")
             return self.fallback.authorize(
                 scope, command_display, cwd, reason, cancellation_id, stdin_preview=stdin_preview
@@ -212,15 +330,20 @@ class NativePromptAuthorizer:
                 os.setgroups([scope.creds.gid])
                 os.setuid(scope.creds.uid)
 
-        prompt_proc = subprocess.Popen(
-            [self.prompt_bin],
-            stdin=subprocess.PIPE,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.DEVNULL,
-            env=wayland_env,
-            preexec_fn=_drop_privs,
-            start_new_session=True,
-        )
+        try:
+            prompt_proc = subprocess.Popen(
+                [self.prompt_bin],
+                stdin=subprocess.PIPE,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.DEVNULL,
+                env=wayland_env,
+                preexec_fn=_drop_privs,
+                start_new_session=True,
+                pass_fds=(wayland_fd,) if wayland_fd is not None else (),
+            )
+        finally:
+            if wayland_fd is not None:
+                os.close(wayland_fd)
 
         init_payload: dict[str, object] = {
             "type": "init",

@@ -29,20 +29,76 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <cerrno>
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <iostream>
 #include <string>
+#include <sys/prctl.h>
+#include <sys/resource.h>
 #include <unistd.h>
 
 namespace {
 
+void scrub(QByteArray &buf) {
+    if (!buf.isEmpty()) explicit_bzero(buf.data(), static_cast<size_t>(buf.size()));
+}
+
+void scrub(QString &str) {
+    if (!str.isEmpty()) explicit_bzero(str.data(), static_cast<size_t>(str.size()) * sizeof(QChar));
+}
+
+void writeAll(const QByteArray &line) {
+    const char *p = line.constData();
+    size_t left = static_cast<size_t>(line.size());
+    while (left > 0) {
+        const ssize_t n = ::write(STDOUT_FILENO, p, left);
+        if (n < 0) {
+            if (errno == EINTR) continue;
+            return;
+        }
+        p += n;
+        left -= static_cast<size_t>(n);
+    }
+}
+
 void emitJson(const QJsonObject &obj) {
     QByteArray line = QJsonDocument(obj).toJson(QJsonDocument::Compact);
     line.append('\n');
-    ssize_t written = ::write(STDOUT_FILENO, line.constData(), static_cast<size_t>(line.size()));
-    (void)written;
+    writeAll(line);
+    scrub(line);
+}
+
+// Builds the password line by hand so no copy of the secret lands in QJsonObject storage we cannot scrub.
+void emitPassword(QString &pw) {
+    QByteArray utf8 = pw.toUtf8();
+    static constexpr char kPrefix[] = "{\"type\":\"password\",\"value\":\"";
+    static constexpr char kSuffix[] = "\"}\n";
+    static constexpr char kHex[] = "0123456789abcdef";
+    QByteArray line;
+    // Worst case every byte becomes \u00XX; reserving up front avoids reallocations leaving stray copies.
+    line.reserve(static_cast<qsizetype>(sizeof(kPrefix) + sizeof(kSuffix)) + utf8.size() * 6);
+    line.append(kPrefix);
+    for (const char ch : std::as_const(utf8)) {
+        const auto c = static_cast<unsigned char>(ch);
+        if (c == '"' || c == '\\') {
+            line.append('\\');
+            line.append(static_cast<char>(c));
+        } else if (c < 0x20) {
+            line.append("\\u00");
+            line.append(kHex[c >> 4]);
+            line.append(kHex[c & 0xf]);
+        } else {
+            line.append(static_cast<char>(c));
+        }
+    }
+    line.append(kSuffix);
+    writeAll(line);
+    scrub(line);
+    scrub(utf8);
+    scrub(pw);
 }
 
 QString escapeHtml(const QString &s) {
@@ -572,13 +628,12 @@ public:
 
         connect(m_pwEdit, &QLineEdit::returnPressed, this, [this]() {
             if (m_done) return;
-            const QString pw = m_pwEdit->text();
+            QString pw = m_pwEdit->text();
             if (pw.isEmpty()) return;
             m_pwEdit->setEnabled(false);
-            QJsonObject msg;
-            msg[QStringLiteral("type")] = QStringLiteral("password");
-            msg[QStringLiteral("value")] = pw;
-            emitJson(msg);
+            // Clearing first drops the edit's reference, so scrubbing pw zeroes the only copy.
+            m_pwEdit->clear();
+            emitPassword(pw);
         });
 
         m_pwEdit->installEventFilter(this);
@@ -593,6 +648,7 @@ public:
         if (state == QStringLiteral("matched") || state == QStringLiteral("close")) {
             // Disappearing immediately is the confirmation
             m_done = true;
+            m_pwEdit->clear();
             qApp->quit();
             return;
         }
@@ -646,6 +702,7 @@ public:
     void cancelAndQuit() {
         if (m_done) return;
         m_done = true;
+        m_pwEdit->clear();
         QJsonObject msg;
         msg[QStringLiteral("type")] = QStringLiteral("cancel");
         emitJson(msg);
@@ -708,6 +765,11 @@ private:
 } // namespace
 
 int main(int argc, char **argv) {
+    // Keep the typed password out of core dumps and away from same-uid ptrace/proc/<pid>/mem.
+    ::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    const struct rlimit noCore = {0, 0};
+    ::setrlimit(RLIMIT_CORE, &noCore);
+
     std::string initLine;
     if (!std::getline(std::cin, initLine)) {
         return 1;
