@@ -16,7 +16,8 @@ def make_stat(pid: int, comm: str, ppid: int, session: int, starttime: int) -> s
 class TestScope(unittest.TestCase):
     def test_parse_proc_stat_with_parens_and_spaces(self) -> None:
         raw = make_stat(42, "weird (proc) name", ppid=10, session=5, starttime=987654)
-        comm, ppid, session, starttime = parse_proc_stat(raw)
+        comm, ppid, session, starttime, state = parse_proc_stat(raw)
+        self.assertEqual(state, "S")
         self.assertEqual(comm, "weird (proc) name")
         self.assertEqual(ppid, 10)
         self.assertEqual(session, 5)

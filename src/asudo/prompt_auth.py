@@ -22,7 +22,16 @@ from . import DEFAULT_AUTH_TIMEOUT
 from .pam_auth import configured_pam_service, is_admin_user, verify_pam_password
 from .polkit_auth import Authorizer, PolkitAuthorizer
 from .protocol import MAX_COMMAND_DISPLAY, MAX_CWD_DISPLAY, MAX_LABEL_DISPLAY, sanitize_display
-from .scope import CallerScope, PeerCreds, ProcInfo, get_peer_creds, parse_proc_stat, walk_ancestry
+from .scope import (
+    CallerScope,
+    PeerCreds,
+    ProcInfo,
+    close_peer_creds,
+    get_peer_creds,
+    parse_proc_stat,
+    peer_still_alive,
+    walk_ancestry,
+)
 
 LOG = logging.getLogger("asudo.prompt_auth")
 
@@ -136,10 +145,10 @@ def _read_proc_stat_only(pid: int) -> ProcInfo | None:
     """Like read_proc_info but never touches /proc/<pid>/environ."""
     try:
         with open(f"/proc/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
-            comm, ppid, session, starttime = parse_proc_stat(f.read())
+            comm, ppid, session, starttime, state = parse_proc_stat(f.read())
     except (OSError, ValueError):
         return None
-    return ProcInfo(pid=pid, ppid=ppid, session=session, starttime=starttime, comm=comm, environ={})
+    return ProcInfo(pid=pid, ppid=ppid, session=session, starttime=starttime, comm=comm, environ={}, state=state)
 
 
 def _complete_ancestry(pid: int) -> list[ProcInfo] | None:
@@ -326,18 +335,21 @@ def _connect_verified_wayland(uid: int, caller_pid: int, runtime_dir: str) -> in
                 continue
             finally:
                 os.close(path_fd)
-            chain = _trusted_compositor_chain(peer, uid, caller_pid, caller_chain)
-            if chain is None:
-                LOG.warning("Rejecting Wayland socket %s: untrusted peer pid=%d uid=%d", name, peer.pid, peer.uid)
-                sock.close()
-                continue
-            association = _session_association(chain, uid, session)
-            if association is None:
-                LOG.warning("Rejecting Wayland socket %s: peer pid=%d is outside the graphical session", name, peer.pid)
-                sock.close()
-                continue
-            entry = (chain[0].starttime, int(name.split("-", 1)[1]), sock, peer.pid)
-            (direct if association == "direct" else indirect).append(entry)
+            try:
+                chain = _trusted_compositor_chain(peer, uid, caller_pid, caller_chain)
+                if chain is None or not peer_still_alive(peer):
+                    LOG.warning("Rejecting Wayland socket %s: untrusted peer pid=%d uid=%d", name, peer.pid, peer.uid)
+                    sock.close()
+                    continue
+                association = _session_association(chain, uid, session)
+                if association is None:
+                    LOG.warning("Rejecting Wayland socket %s: peer pid=%d is outside the graphical session", name, peer.pid)
+                    sock.close()
+                    continue
+                entry = (chain[0].starttime, int(name.split("-", 1)[1]), sock, peer.pid)
+                (direct if association == "direct" else indirect).append(entry)
+            finally:
+                close_peer_creds(peer)
         if direct:
             pool = direct
         elif len({entry[3] for entry in indirect}) == 1:

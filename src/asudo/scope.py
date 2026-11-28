@@ -2,10 +2,14 @@
 
 from __future__ import annotations
 
+import errno
 import os
 import pwd
+import select
+import signal
 import socket
 import struct
+import sys
 from dataclasses import dataclass
 from typing import Callable
 
@@ -50,12 +54,18 @@ THREAD_ENV_KEYS = (
     "CODEX_THREAD_ID",
 )
 
+MAX_ENVIRON_BYTES = 256 * 1024
+# SO_PEERPIDFD (Linux >= 6.5); older Python builds may not export the constant.
+SO_PEERPIDFD = getattr(socket, "SO_PEERPIDFD", 77) if sys.platform.startswith("linux") else None
+
 
 @dataclass(frozen=True)
 class PeerCreds:
     pid: int
     uid: int
     gid: int
+    # pidfd pinning the connecting process (SO_PEERPIDFD), or -1 when unavailable.
+    pidfd: int = -1
 
 
 @dataclass(frozen=True)
@@ -66,6 +76,7 @@ class ProcInfo:
     starttime: int
     comm: str
     environ: dict[str, str]
+    state: str = ""
 
 
 @dataclass(frozen=True)
@@ -88,24 +99,91 @@ class CallerScope:
     harness: str
 
 
+def _pidfd_pid(pidfd: int) -> int:
+    """Return the PID a pidfd refers to (-1 if the process has exited)."""
+    with open(f"/proc/self/fdinfo/{pidfd}", "r", encoding="ascii", errors="replace") as f:
+        for line in f:
+            if line.startswith("Pid:"):
+                return int(line.split()[1])
+    raise OSError("pidfd fdinfo lacks Pid field")
+
+
 def get_peer_creds(sock: socket.socket) -> PeerCreds:
+    """Return peer credentials, pinning the peer with SO_PEERPIDFD when available.
+
+    SO_PEERCRED's PID can be recycled if the peer exits; a pidfd refers to the
+    exact connecting process, so the daemon can later confirm (via
+    peer_still_alive) that /proc data it read belonged to that process.
+    """
     raw = sock.getsockopt(socket.SOL_SOCKET, socket.SO_PEERCRED, struct.calcsize("3i"))
     pid, uid, gid = struct.unpack("3i", raw)
-    return PeerCreds(pid=pid, uid=uid, gid=gid)
+    if SO_PEERPIDFD is None:
+        return PeerCreds(pid=pid, uid=uid, gid=gid)
+    try:
+        pidfd = sock.getsockopt(socket.SOL_SOCKET, SO_PEERPIDFD)
+    except OSError as exc:
+        # Fall back only when the kernel lacks SO_PEERPIDFD; any other failure
+        # (peer gone, fd exhaustion, ...) rejects the peer.
+        if exc.errno in (errno.ENOPROTOOPT, errno.EOPNOTSUPP):
+            return PeerCreds(pid=pid, uid=uid, gid=gid)
+        raise
+    try:
+        pidfd_pid = _pidfd_pid(pidfd)
+    except (OSError, ValueError) as exc:
+        os.close(pidfd)
+        raise OSError(f"Unable to inspect peer pidfd: {exc}") from exc
+    if pidfd_pid <= 0:
+        os.close(pidfd)
+        raise ProcessLookupError("Peer process has already exited")
+    return PeerCreds(pid=pidfd_pid, uid=uid, gid=gid, pidfd=pidfd)
 
 
-def parse_proc_stat(stat_text: str) -> tuple[str, int, int, int]:
-    """Parse /proc/<pid>/stat -> (comm, ppid, session, starttime)."""
+def peer_still_alive(creds: PeerCreds) -> bool:
+    """True unless the pinned peer process is known to have exited.
+
+    Without a pidfd (old kernels) this cannot be checked and returns True.
+    """
+    if creds.pidfd < 0:
+        return True
+    # A pidfd polls readable once the process has exited, even while it is an
+    # unreaped zombie (which pidfd_send_signal(..., 0) still reports as alive).
+    try:
+        poller = select.poll()
+        poller.register(creds.pidfd, select.POLLIN)
+        if poller.poll(0):
+            return False
+    except OSError:
+        pass
+    try:
+        signal.pidfd_send_signal(creds.pidfd, 0)
+    except ProcessLookupError:
+        return False
+    except OSError:
+        return True
+    return True
+
+
+def close_peer_creds(creds: PeerCreds) -> None:
+    if creds.pidfd >= 0:
+        try:
+            os.close(creds.pidfd)
+        except OSError:
+            pass
+
+
+def parse_proc_stat(stat_text: str) -> tuple[str, int, int, int, str]:
+    """Parse /proc/<pid>/stat -> (comm, ppid, session, starttime, state)."""
     lparen = stat_text.index("(")
     rparen = stat_text.rindex(")")
     comm = stat_text[lparen + 1 : rparen]
     fields = stat_text[rparen + 2 :].split()
     if len(fields) < 20:
         raise ValueError(f"Unexpected /proc/stat field count: {len(fields)}")
+    state = fields[0]
     ppid = int(fields[1])
     session = int(fields[3])
     starttime = int(fields[19])
-    return comm, ppid, session, starttime
+    return comm, ppid, session, starttime, state
 
 
 def parse_proc_environ(raw: bytes) -> dict[str, str]:
@@ -126,14 +204,18 @@ def parse_proc_environ(raw: bytes) -> dict[str, str]:
 def read_proc_info(pid: int, proc_root: str = "/proc") -> ProcInfo | None:
     try:
         with open(f"{proc_root}/{pid}/stat", "r", encoding="utf-8", errors="replace") as f:
-            comm, ppid, session, starttime = parse_proc_stat(f.read())
+            comm, ppid, session, starttime, state = parse_proc_stat(f.read())
     except (OSError, ValueError):
         return None
 
     env: dict[str, str] = {}
     try:
         with open(f"{proc_root}/{pid}/environ", "rb") as f:
-            env = parse_proc_environ(f.read())
+            raw = f.read(MAX_ENVIRON_BYTES)
+        if len(raw) >= MAX_ENVIRON_BYTES and not raw.endswith(b"\x00"):
+            # Hit the cap mid-entry: drop the truncated trailing variable.
+            raw = raw[: raw.rfind(b"\x00") + 1]
+        env = parse_proc_environ(raw)
     except OSError:
         pass
 
@@ -144,6 +226,7 @@ def read_proc_info(pid: int, proc_root: str = "/proc") -> ProcInfo | None:
         starttime=starttime,
         comm=comm,
         environ=env,
+        state=state,
     )
 
 
@@ -175,9 +258,11 @@ def is_anchor_alive(
     anchor_starttime: int,
     reader: Callable[[int], ProcInfo | None] = read_proc_info,
 ) -> bool:
-    """Verify the anchor process still exists and has not been PID-recycled."""
+    """Verify the anchor process still exists, is not a zombie, and has not been PID-recycled."""
     info = reader(anchor_pid)
-    return info is not None and info.starttime == anchor_starttime
+    if info is None or info.starttime != anchor_starttime:
+        return False
+    return info.state not in ("Z", "X")
 
 
 def _extract_thread_id(env: dict[str, str]) -> tuple[str, str]:
@@ -213,7 +298,7 @@ def _is_session_manager(proc: ProcInfo, verify_exe: bool = False) -> bool:
     return not verify_exe or _exe_is_root_owned(proc.pid) is not False
 
 
-def _lookup_username(uid: int) -> str:
+def lookup_username(uid: int) -> str:
     try:
         return pwd.getpwuid(uid).pw_name
     except KeyError:
@@ -243,7 +328,7 @@ def resolve_scope(
         raise RuntimeError(f"Unable to inspect caller process {creds.pid}")
 
     caller = chain[0]
-    username = _lookup_username(creds.uid)
+    username = lookup_username(creds.uid)
 
     # Never look at or above a session manager / subreaper (systemd --user, init, ...):
     # orphaned or double-forked processes reparented to it would otherwise all share it

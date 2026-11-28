@@ -1,16 +1,22 @@
-#!/usr/bin/env python3
+#!/usr/bin/python3 -I
 """Entry point for the asudo root broker daemon."""
 
 import os
 import sys
 
-for candidate in (
-    os.path.join(os.path.dirname(os.path.realpath(__file__)), "..", "src"),
-    "/usr/local/lib/asudo",
-):
+# Prefer the root-owned install location. A source checkout fallback is only
+# allowed for development runs: when installed under /usr/local/libexec, fail
+# closed rather than probe /usr/local/src.
+_here = os.path.dirname(os.path.realpath(__file__))
+_candidates = ["/usr/local/lib/asudo"]
+if _here != "/usr/local/libexec":
+    _candidates.append(os.path.join(_here, "..", "src"))
+for candidate in _candidates:
     if os.path.isdir(os.path.join(candidate, "asudo")):
         sys.path.insert(0, candidate)
         break
+else:
+    sys.exit("asudo-daemon: asudo library not found in " + ", ".join(_candidates))
 
 from asudo.daemon import main
 

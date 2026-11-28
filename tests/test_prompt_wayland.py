@@ -1063,7 +1063,11 @@ class TestLiveSession(unittest.TestCase):
         fd = int(env["WAYLAND_SOCKET"])
         try:
             s = socket.socket(fileno=os.dup(fd))
-            peer_pid = prompt_auth.get_peer_creds(s).pid
+            peer = prompt_auth.get_peer_creds(s)
+            try:
+                peer_pid = peer.pid
+            finally:
+                prompt_auth.close_peer_creds(peer)
             s.close()
             exe = os.path.basename(os.readlink(f"/proc/{peer_pid}/exe"))
             self.assertIn(exe, prompt_auth.TRUSTED_COMPOSITORS)

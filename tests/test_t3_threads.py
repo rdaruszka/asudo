@@ -69,27 +69,27 @@ class TestT3Threads(unittest.TestCase):
         self.tmpdir.cleanup()
 
     def test_root_thread_title(self) -> None:
-        title = resolve_root_thread_title(1000, "root-1", db_path=self.db_path)
+        title = resolve_root_thread_title(os.getuid(), "root-1", db_path=self.db_path)
         self.assertEqual(title, "Main Feature Thread")
 
     def test_child_resolves_to_root_via_lineage_root(self) -> None:
-        title = resolve_root_thread_title(1000, "child-1", db_path=self.db_path)
+        title = resolve_root_thread_title(os.getuid(), "child-1", db_path=self.db_path)
         self.assertEqual(title, "Main Feature Thread")
 
     def test_grandchild_walks_parent_chain_to_root(self) -> None:
-        title = resolve_root_thread_title(1000, "grandchild-1", db_path=self.db_path)
+        title = resolve_root_thread_title(os.getuid(), "grandchild-1", db_path=self.db_path)
         self.assertEqual(title, "Main Feature Thread")
 
     def test_subagent_table_fallback_resolves_to_root(self) -> None:
-        title = resolve_root_thread_title(1000, "native-sub-1", db_path=self.db_path)
+        title = resolve_root_thread_title(os.getuid(), "native-sub-1", db_path=self.db_path)
         self.assertEqual(title, "Main Feature Thread")
 
     def test_legacy_projection_threads_fallback(self) -> None:
-        title = resolve_root_thread_title(1000, "legacy-1", db_path=self.db_path)
+        title = resolve_root_thread_title(os.getuid(), "legacy-1", db_path=self.db_path)
         self.assertEqual(title, "Legacy Thread Name")
 
     def test_missing_db_returns_none(self) -> None:
-        title = resolve_root_thread_title(1000, "root-1", db_path="/nonexistent/state.sqlite")
+        title = resolve_root_thread_title(os.getuid(), "root-1", db_path="/nonexistent/state.sqlite")
         self.assertIsNone(title)
 
 
