@@ -89,10 +89,17 @@ class TestCliAndEnv(unittest.TestCase):
     def test_build_stdin_preview_strips_control_and_format_chars(self) -> None:
         raw = "a\u202eb\u2066c\u200bd\u200ee\u200ff\ufeffg\x1b[31mh\ri\x7fj\x85k\tl\nm"
         prev = build_stdin_preview(raw.encode("utf-8"), True)
-        self.assertEqual(prev["text"], "abcdefg[31mhijk\tl\nm")
+        self.assertEqual(prev["text"], "abcdefg[31mh\nijk\tl\nm")
         for ch in prev["text"]:
             if ch not in "\n\t":
                 self.assertNotIn(unicodedata.category(ch), ("Cc", "Cf"), repr(ch))
+
+    def test_build_stdin_preview_normalizes_bare_cr_to_newline(self) -> None:
+        raw = b'x = 1  # setup\rprint("EXECUTED-AFTER-CR")\n'
+        prev = build_stdin_preview(raw, True)
+        self.assertIsNotNone(prev)
+        self.assertEqual(prev["text"], 'x = 1  # setup\nprint("EXECUTED-AFTER-CR")')
+        self.assertEqual(prev["lines"], 2)
 
     def test_build_stdin_preview_keeps_visible_unicode_intact(self) -> None:
         # Stripping must only remove Cc/Cf: accents, combining marks, CJK, emoji, tabs and

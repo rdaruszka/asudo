@@ -541,8 +541,8 @@ public:
                 previewLayout->addWidget(editor);
 
                 // "lines" counts only what the preview holds, so extra lines are scrollable.
-                // "truncated" means the 16 KiB preview cap cut stdin off: those bytes are not
-                // shown anywhere. A live stream additionally gets its own warning below.
+                // "truncated" means the 16,384-char preview cap cut stdin off: those chars are
+                // not shown anywhere. A live stream additionally gets its own warning below.
                 QStringList hints;
                 const int extra = qMax(0, stdinLines - 5);
                 if (extra > 0) {
@@ -551,7 +551,7 @@ public:
                                  .arg(extra == 1 ? QStringLiteral("line") : QStringLiteral("lines"));
                 }
                 if (stdinTruncated) {
-                    hints << QStringLiteral("Preview truncated at 16 KiB \u2014 remaining stdin is not shown");
+                    hints << QStringLiteral("Preview truncated at 16,384 chars \u2014 remaining stdin is not shown");
                 }
                 if (!hints.isEmpty()) {
                     auto *moreLbl = new QLabel(hints.join(QStringLiteral("\n")), previewBox);

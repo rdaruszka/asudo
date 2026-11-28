@@ -53,15 +53,17 @@ def build_stdin_preview(data: bytes, stdin_eof: bool) -> dict[str, object] | Non
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return binary
-    # Drop control (Cc, except newline/tab) and format (Cf: BiDi overrides/isolates, LRM/RLM,
-    # zero-width) characters so the preview cannot be visually reordered or hide content.
+    # Normalize CRLF and bare CR to LF before stripping Cc/Cf so interpreters like
+    # python3/node that treat bare CR as a line terminator cannot disguise payloads
+    # as trailing comment text on a single line.
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
     filtered = "".join(
-        ch for ch in text
+        ch for ch in normalized
         if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf")
     )
     trimmed = filtered.rstrip("\n")
     if not trimmed:
-        if len(filtered) != len(text):
+        if len(filtered) != len(normalized):
             # Only non-printable characters were supplied: still report them as stdin.
             return binary
         # Never hide the stdin badge while more data may still arrive after approval.
