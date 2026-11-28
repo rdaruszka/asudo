@@ -189,8 +189,28 @@ def _extract_thread_id(env: dict[str, str]) -> tuple[str, str]:
     return "", ""
 
 
-def _is_session_manager(proc: ProcInfo) -> bool:
-    return proc.pid <= 1 or proc.comm.lower() in SESSION_MANAGER_COMMS
+def _exe_is_root_owned(pid: int, proc_root: str = "/proc") -> bool | None:
+    """True/False when the exe owner is known; None when the metadata is unavailable."""
+    try:
+        return os.stat(f"{proc_root}/{pid}/exe").st_uid == 0
+    except OSError:
+        return None
+
+
+def _is_session_manager(proc: ProcInfo, verify_exe: bool = False) -> bool:
+    """True for PID 1 or a genuine session manager / subreaper (e.g. systemd --user).
+
+    comm is writable by any process (prctl(PR_SET_NAME) / /proc/self/comm), so a matching
+    name alone never cuts the chain: the process must also be a direct child of PID 1 and,
+    when verifiable against the real /proc, not run an executable confirmed as non-root-owned.
+    Unavailable exe metadata still counts as a session manager, so an unverifiable genuine
+    systemd --user never becomes a shared lease anchor for orphans.
+    """
+    if proc.pid <= 1:
+        return True
+    if proc.comm.lower() not in SESSION_MANAGER_COMMS or proc.ppid != 1:
+        return False
+    return not verify_exe or _exe_is_root_owned(proc.pid) is not False
 
 
 def _lookup_username(uid: int) -> str:
@@ -212,7 +232,8 @@ def resolve_scope(
       1. Highest ancestor carrying a thread/conversation env var (e.g. T3CODE_THREAD_ID).
          Reading from the highest ancestor prevents ephemeral child shells from
          spoofing another thread's ID. A T3 thread title is only resolved when that
-         ancestor runs under t3code; otherwise the label is marked unverified.
+         ancestor runs under t3code; otherwise the label is marked unverified. Even a
+         resolved title is advisory and never replaces the kernel-derived provenance.
       2. Highest ancestor matching a known agent harness binary (claude, codex, etc.),
          or direct child of a known orchestrator (t3code).
       3. Direct parent process (e.g. interactive terminal shell testing asudo).
@@ -227,8 +248,11 @@ def resolve_scope(
     # Never look at or above a session manager / subreaper (systemd --user, init, ...):
     # orphaned or double-forked processes reparented to it would otherwise all share it
     # as a single common lease anchor.
+    # The executable owner is only verifiable against the real /proc, and only root can stat
+    # /proc/<pid>/exe of arbitrary processes.
+    verify_exe = reader is read_proc_info and os.geteuid() == 0
     for idx, proc in enumerate(chain):
-        if idx > 0 and _is_session_manager(proc):
+        if idx > 0 and _is_session_manager(proc, verify_exe=verify_exe):
             chain = chain[:idx]
             break
 
@@ -271,16 +295,17 @@ def resolve_scope(
     thread_title = title_resolver(creds.uid, thread_id) if thread_verified else None
 
     cwd_base = sanitize_display(os.path.basename(cwd.rstrip("/")) if cwd else "", max_len=40)
-    if thread_title:
-        label = thread_title
-    elif t3_unverified:
-        label = f"{harness} pid {anchor.pid} \u00b7 unverified T3 thread"
-        if cwd_base:
-            label += f" ({cwd_base})"
-    elif cwd_base:
-        label = f"{harness} ({cwd_base})"
-    else:
-        label = harness
+    # Kernel-derived provenance (anchor comm + PID) always leads the label. A T3 thread title
+    # comes from a user-writable database, so it is only appended last as advisory text.
+    parts = [f"{harness} (pid {anchor.pid})"]
+    if t3_unverified:
+        parts.append("unverified T3 thread")
+    if cwd_base:
+        parts.append(cwd_base)
+    clean_title = sanitize_display(thread_title or "", max_len=60)
+    if clean_title:
+        parts.append(f'T3 title (unverified): "{clean_title}"')
+    label = " \u00b7 ".join(parts)
 
     key = ScopeKey(
         uid=creds.uid,

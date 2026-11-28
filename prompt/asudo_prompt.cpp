@@ -476,14 +476,14 @@ public:
             if (!stdinText.isEmpty()) {
                 badgeText = QStringLiteral("%1%2 %3 \u00b7 %4")
                                 .arg(stdinLines)
-                                .arg(stdinTruncated ? QStringLiteral("+") : QString())
+                                .arg(stdinTruncated || stdinStreaming ? QStringLiteral("+") : QString())
                                 .arg(stdinLines == 1 ? QStringLiteral("line") : QStringLiteral("lines"))
                                 .arg(stdinKind);
             } else if (stdinBinary) {
                 const qint64 bytes = stdinInfo.value(QStringLiteral("bytes")).toInteger(0);
                 badgeText = QStringLiteral("%1%2 \u00b7 binary %3")
                                 .arg(formatBytes(bytes))
-                                .arg(stdinTruncated ? QStringLiteral("+") : QString())
+                                .arg(stdinTruncated || stdinStreaming ? QStringLiteral("+") : QString())
                                 .arg(stdinKind);
             } else {
                 badgeText = stdinKind;
@@ -540,19 +540,22 @@ public:
                 editor->setFixedHeight(visibleLines * linePx + 4);
                 previewLayout->addWidget(editor);
 
-                // A live stream gets its own explicit warning below instead of a truncation note.
-                if (stdinLines > 5 || (stdinTruncated && !stdinStreaming)) {
-                    const int extra = qMax(0, stdinLines - 5);
-                    QString hint;
-                    if (extra > 0) {
-                        hint = QStringLiteral("+ %1%2 more %3 (scroll to inspect)")
-                                   .arg(extra)
-                                   .arg(stdinTruncated ? QStringLiteral("+") : QString())
-                                   .arg(extra == 1 ? QStringLiteral("line") : QStringLiteral("lines"));
-                    } else {
-                        hint = QStringLiteral("truncated at preview limit (scroll to inspect)");
-                    }
-                    auto *moreLbl = new QLabel(hint, previewBox);
+                // "lines" counts only what the preview holds, so extra lines are scrollable.
+                // "truncated" means the 16 KiB preview cap cut stdin off: those bytes are not
+                // shown anywhere. A live stream additionally gets its own warning below.
+                QStringList hints;
+                const int extra = qMax(0, stdinLines - 5);
+                if (extra > 0) {
+                    hints << QStringLiteral("+ %1 more %2 (scroll to inspect)")
+                                 .arg(extra)
+                                 .arg(extra == 1 ? QStringLiteral("line") : QStringLiteral("lines"));
+                }
+                if (stdinTruncated) {
+                    hints << QStringLiteral("Preview truncated at 16 KiB \u2014 remaining stdin is not shown");
+                }
+                if (!hints.isEmpty()) {
+                    auto *moreLbl = new QLabel(hints.join(QStringLiteral("\n")), previewBox);
+                    moreLbl->setWordWrap(true);
                     QFont moreFont = font();
                     moreFont.setPointSizeF(qMax(8.0, headFont.pointSizeF() - 1.5));
                     moreLbl->setFont(moreFont);

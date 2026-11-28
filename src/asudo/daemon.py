@@ -12,6 +12,7 @@ import socket
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from typing import Any, Callable
 
@@ -43,7 +44,7 @@ def build_stdin_preview(data: bytes, stdin_eof: bool) -> dict[str, object] | Non
         if not stdin_eof:
             return {"streaming": True}
         return None
-    binary: dict[str, object] = {"binary": True, "bytes": len(data), "truncated": not stdin_eof}
+    binary: dict[str, object] = {"binary": True, "bytes": len(data), "truncated": False}
     if not stdin_eof:
         binary["streaming"] = True
     if b"\x00" in data:
@@ -52,16 +53,26 @@ def build_stdin_preview(data: bytes, stdin_eof: bool) -> dict[str, object] | Non
         text = data.decode("utf-8")
     except UnicodeDecodeError:
         return binary
-    trimmed = text.rstrip("\n")
+    # Drop control (Cc, except newline/tab) and format (Cf: BiDi overrides/isolates, LRM/RLM,
+    # zero-width) characters so the preview cannot be visually reordered or hide content.
+    filtered = "".join(
+        ch for ch in text
+        if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    trimmed = filtered.rstrip("\n")
     if not trimmed:
+        if len(filtered) != len(text):
+            # Only non-printable characters were supplied: still report them as stdin.
+            return binary
         # Never hide the stdin badge while more data may still arrive after approval.
         return None if stdin_eof else {"streaming": True}
-    lines = trimmed.splitlines()
-    truncated = (not stdin_eof) or len(trimmed) > MAX_PREVIEW_CHARS
+    shown = trimmed[:MAX_PREVIEW_CHARS]
     preview: dict[str, object] = {
-        "text": trimmed[:MAX_PREVIEW_CHARS],
-        "lines": len(lines),
-        "truncated": truncated,
+        "text": shown,
+        # Lines actually present in the (scrollable) preview, not past the preview cap.
+        "lines": len(shown.splitlines()),
+        # Preview cap reached; live streaming is reported separately via "streaming".
+        "truncated": len(trimmed) > MAX_PREVIEW_CHARS,
     }
     if not stdin_eof:
         preview["streaming"] = True
@@ -73,7 +84,11 @@ def resolve_effective_cwd(pid: int, requested: str, proc_root: str = "/proc") ->
 
     The kernel view (/proc/<pid>/cwd) cannot be forged by the client, so the directory
     shown for approval is the one the command actually runs in.
+
+    Raises ValueError for a requested path containing NUL.
     """
+    if "\x00" in requested:
+        raise ValueError("Working directory contains a NUL byte")
     try:
         return os.readlink(f"{proc_root}/{pid}/cwd")
     except OSError:
@@ -270,7 +285,11 @@ class AsudoDaemon:
 
         op = req.get("op", "exec")
         requested_cwd = req.get("cwd") if isinstance(req.get("cwd"), str) else "/"
-        cwd = resolve_effective_cwd(creds.pid, requested_cwd)
+        try:
+            cwd = resolve_effective_cwd(creds.pid, requested_cwd)
+        except ValueError as exc:
+            send_message(conn, {"type": "error", "message": f"Invalid working directory: {exc}", "code": 2})
+            return
 
         try:
             scope = self._resolve_scope(creds, cwd)

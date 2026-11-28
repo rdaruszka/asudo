@@ -12,7 +12,7 @@ from unittest import mock
 
 from asudo.cli import main as cli_main
 from asudo.cli import _collect_safe_env, parse_cli_args
-from asudo.daemon import AsudoDaemon, build_stdin_preview
+from asudo.daemon import MAX_PREVIEW_CHARS, AsudoDaemon, build_stdin_preview, resolve_effective_cwd
 from asudo.leases import LeaseStore
 from asudo.polkit_auth import PolkitAuthorizer, build_polkit_message
 from asudo.protocol import MAX_COMMAND_DISPLAY, format_command, format_grant_scope, sanitize_display
@@ -82,8 +82,90 @@ class TestCliAndEnv(unittest.TestCase):
         self.assertIsNone(build_stdin_preview(b"\n\n", True))
         text_prev = build_stdin_preview(b"head\n", False)
         self.assertTrue(text_prev["streaming"])
-        self.assertTrue(text_prev["truncated"])
+        # Streaming is reported separately; the short preview itself is not truncated.
+        self.assertFalse(text_prev["truncated"])
         self.assertTrue(build_stdin_preview(b"\x00", False)["streaming"])
+
+    def test_build_stdin_preview_strips_control_and_format_chars(self) -> None:
+        raw = "a\u202eb\u2066c\u200bd\u200ee\u200ff\ufeffg\x1b[31mh\ri\x7fj\x85k\tl\nm"
+        prev = build_stdin_preview(raw.encode("utf-8"), True)
+        self.assertEqual(prev["text"], "abcdefg[31mhijk\tl\nm")
+        for ch in prev["text"]:
+            if ch not in "\n\t":
+                self.assertNotIn(unicodedata.category(ch), ("Cc", "Cf"), repr(ch))
+
+    def test_build_stdin_preview_keeps_visible_unicode_intact(self) -> None:
+        # Stripping must only remove Cc/Cf: accents, combining marks, CJK, emoji, tabs and
+        # newlines must reach the HUD exactly as the command will receive them.
+        raw = "h\u00e9llo \u4e16\u754c \U0001F44D e\u0301 \u03a9\tx\ny  z"
+        self.assertEqual(build_stdin_preview(raw.encode("utf-8"), True)["text"], raw)
+
+    def test_build_stdin_preview_tracks_truncation_separately_from_streaming(self) -> None:
+        big = b"x" * (MAX_PREVIEW_CHARS + 10)
+        live = build_stdin_preview(big, False)
+        self.assertTrue(live["truncated"])
+        self.assertTrue(live["streaming"])
+        self.assertEqual(live["lines"], 1)
+        self.assertEqual(len(live["text"]), MAX_PREVIEW_CHARS)
+        done = build_stdin_preview(big, True)
+        self.assertTrue(done["truncated"])
+        self.assertNotIn("streaming", done)
+        short_live = build_stdin_preview(b"a\nb\n", False)
+        self.assertFalse(short_live["truncated"])
+        self.assertTrue(short_live["streaming"])
+        # Lines count only what the preview holds.
+        many = build_stdin_preview(b"l\n" * MAX_PREVIEW_CHARS, True)
+        self.assertTrue(many["truncated"])
+        self.assertEqual(many["lines"], len(many["text"].splitlines()))
+
+    def test_r3_binary_preview_reports_streaming_not_truncation(self) -> None:
+        # R3: a live binary stream is "streaming", not "truncated" (nothing was cut at the
+        # preview cap); a completed binary stdin is neither.
+        for data in (b"\x00\x01bin", b"\xff\xfe\x80"):
+            live = build_stdin_preview(data, False)
+            self.assertTrue(live["binary"], data)
+            self.assertEqual(live["bytes"], len(data))
+            self.assertFalse(live["truncated"], data)
+            self.assertTrue(live["streaming"], data)
+            done = build_stdin_preview(data, True)
+            self.assertTrue(done["binary"], data)
+            self.assertFalse(done["truncated"], data)
+            self.assertNotIn("streaming", done)
+
+    def test_r4_stdin_of_only_stripped_chars_is_still_reported(self) -> None:
+        # R4/T1: completed, non-empty stdin consisting solely of Cc/Cf characters must not be
+        # hidden from the approver; it is summarised as binary with its true byte count.
+        for raw in ("\x1b\x07", "\u202e\u200b\u2066", "\r\n\x1b\n", "\ufeff\n"):
+            data = raw.encode("utf-8")
+            prev = build_stdin_preview(data, True)
+            self.assertIsNotNone(prev, repr(raw))
+            self.assertTrue(prev["binary"], repr(raw))
+            self.assertEqual(prev["bytes"], len(data), repr(raw))
+            self.assertNotIn("text", prev)
+            live = build_stdin_preview(data, False)
+            self.assertTrue(live["streaming"], repr(raw))
+        # Pure newlines are genuinely empty after trimming, as before.
+        self.assertIsNone(build_stdin_preview(b"\n\n", True))
+
+    def test_resolve_effective_cwd_rejects_nul(self) -> None:
+        with self.assertRaises(ValueError):
+            resolve_effective_cwd(999999999, "/tmp\x00/etc", proc_root="/nonexistent")
+
+    def test_build_root_env_validates_color_vars(self) -> None:
+        scope = CallerScope(
+            creds=PeerCreds(100, 1000, 1000),
+            caller_starttime=1,
+            username="alice",
+            key=ScopeKey(1000, 50, 1, "t1"),
+            label="demo",
+            harness="claude",
+        )
+        for key, value in (("COLORTERM", "truecolor"), ("COLORTERM", "24bit"), ("NO_COLOR", "1"),
+                           ("FORCE_COLOR", "0"), ("FORCE_COLOR", "true"), ("FORCE_COLOR", "3")):
+            self.assertEqual(build_root_env({key: value}, scope).get(key), value, (key, value))
+        for key in ("COLORTERM", "NO_COLOR", "FORCE_COLOR"):
+            for bad in ("a\x1b[0m", "a/b", "%s%n", "a\x00b", "x" * 33, "a\nb", "a b", ""):
+                self.assertNotIn(key, build_root_env({key: bad}, scope), (key, bad))
 
     def test_build_polkit_message_includes_cwd_and_grant(self) -> None:
         msg = build_polkit_message("T", "id", "", cwd="/srv/app", grant_scope="This command only")
@@ -420,6 +502,26 @@ class TestDaemonEndToEnd(unittest.TestCase):
         self.assertEqual(out.strip(), workdir)
         self.assertEqual(self.authorizer.calls[0]["cwd"], workdir)
 
+    def test_nul_in_requested_cwd_returns_error_reply(self) -> None:
+        import json
+        import socket as socket_mod
+
+        # No readlink mock: the kernel cwd of this test process is readable, and a NUL in the
+        # requested cwd must still be rejected rather than silently ignored.
+        sock = socket_mod.socket(socket_mod.AF_UNIX, socket_mod.SOCK_STREAM)
+        sock.settimeout(5.0)
+        try:
+            sock.connect(self.sock_path)
+            req = {"op": "exec", "argv": ["/bin/true"], "cwd": "/tmp\x00/etc", "stdin_eof": True}
+            sock.sendall((json.dumps(req) + "\n").encode())
+            reply = json.loads(sock.makefile("rb").readline())
+        finally:
+            sock.close()
+        self.assertEqual(reply["type"], "error")
+        self.assertEqual(reply["code"], 2)
+        self.assertIn("working directory", reply["message"].lower())
+        self.assertEqual(self.authorizer.calls, [])
+
     def test_root_command_env_has_no_proxy_or_unsafe_locale(self) -> None:
         hostile = {
             "HTTPS_PROXY": "http://attacker.example:8080",
@@ -520,6 +622,49 @@ class TestDaemonEndToEnd(unittest.TestCase):
         self.assertEqual(prev["lines"], 1)
         self.assertIn("from-heredoc", prev["text"])
 
+
+    def test_piped_stdin_preview_reaching_prompt_has_no_bidi_or_control_chars(self) -> None:
+        # Full path: CLI prefetch -> daemon -> authorizer. The command still gets the raw bytes.
+        import subprocess, sys
+
+        payload = "safe\u202e;txt.exe\u202c \u2067x\u2069\u200b\x1b[2J\r\nline2\n"
+        repo_src = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        env = dict(os.environ, PYTHONPATH=repo_src)
+        proc = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys; from asudo.cli import main; raise SystemExit(main())",
+                "--socket", self.sock_path, "--", "/bin/cat",
+            ],
+            input=payload.encode("utf-8"), capture_output=True, env=env, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, payload.encode("utf-8"))
+        prev = self.authorizer.calls[0]["stdin_preview"]
+        self.assertEqual(prev["text"], "safe;txt.exe x[2J\nline2")
+        self.assertFalse(prev["truncated"])
+
+    def test_r4_piped_control_only_stdin_reaches_prompt_as_binary(self) -> None:
+        # Full path: CLI prefetch -> daemon -> authorizer for stdin the filter empties out.
+        import subprocess, sys
+
+        payload = "\u202e\x1b\u200b".encode("utf-8")
+        repo_src = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        env = dict(os.environ, PYTHONPATH=repo_src)
+        proc = subprocess.run(
+            [
+                sys.executable, "-c",
+                "import sys; from asudo.cli import main; raise SystemExit(main())",
+                "--socket", self.sock_path, "--", "/bin/cat",
+            ],
+            input=payload, capture_output=True, env=env, check=False,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        self.assertEqual(proc.stdout, payload)
+        prev = self.authorizer.calls[0]["stdin_preview"]
+        self.assertIsNotNone(prev)
+        self.assertTrue(prev["binary"])
+        self.assertEqual(prev["bytes"], len(payload))
 
     def test_r3_daemon_shows_argument_spaces_as_executed(self) -> None:
         argv = ["/bin/echo", "a   b", " lead"]

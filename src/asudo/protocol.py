@@ -12,6 +12,8 @@ from typing import Any, IO
 MAX_LINE_BYTES = 1024 * 1024  # 1 MiB per protocol frame
 MAX_COMMAND_DISPLAY = 8192  # UI cap for commands shown in the HUD / Polkit prompt
 MAX_CWD_DISPLAY = 4096
+# Caller label: kernel provenance (~46) + cwd base (40) + advisory T3 title (85) + separators.
+MAX_LABEL_DISPLAY = 200
 
 
 class ProtocolError(Exception):

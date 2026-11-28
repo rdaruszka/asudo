@@ -16,7 +16,7 @@ from typing import Callable
 from . import DEFAULT_AUTH_TIMEOUT
 from .pam_auth import is_admin_user, verify_pam_password
 from .polkit_auth import Authorizer, PolkitAuthorizer
-from .protocol import MAX_COMMAND_DISPLAY, MAX_CWD_DISPLAY, sanitize_display
+from .protocol import MAX_COMMAND_DISPLAY, MAX_CWD_DISPLAY, MAX_LABEL_DISPLAY, sanitize_display
 from .scope import CallerScope, read_proc_info, walk_ancestry
 
 LOG = logging.getLogger("asudo.prompt_auth")
@@ -231,7 +231,7 @@ class NativePromptAuthorizer:
 
         init_payload: dict[str, object] = {
             "type": "init",
-            "thread": sanitize_display(scope.label, max_len=100),
+            "thread": sanitize_display(scope.label, max_len=MAX_LABEL_DISPLAY),
             "command": sanitize_display(command_display, max_len=MAX_COMMAND_DISPLAY),
             "cwd": sanitize_display(cwd, max_len=MAX_CWD_DISPLAY),
             "reason": sanitize_display(reason, max_len=160),

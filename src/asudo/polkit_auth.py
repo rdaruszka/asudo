@@ -6,7 +6,7 @@ import uuid
 from typing import Protocol
 
 from . import DEFAULT_AUTH_TIMEOUT, POLKIT_ACTION_ID
-from .protocol import MAX_COMMAND_DISPLAY, MAX_CWD_DISPLAY, sanitize_display
+from .protocol import MAX_COMMAND_DISPLAY, MAX_CWD_DISPLAY, MAX_LABEL_DISPLAY, sanitize_display
 from .scope import CallerScope
 
 
@@ -35,7 +35,7 @@ def build_polkit_message(
 ) -> str:
     """Format a compact, scannable Polkit prompt message."""
     lines = [
-        sanitize_display(agent_label, max_len=100),
+        sanitize_display(agent_label, max_len=MAX_LABEL_DISPLAY),
         f"Command: {sanitize_display(command_display, max_len=MAX_COMMAND_DISPLAY)}",
     ]
     clean_cwd = sanitize_display(cwd, max_len=MAX_CWD_DISPLAY)
