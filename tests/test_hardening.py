@@ -359,7 +359,11 @@ class TestInitialFrameDeadline(DaemonHarness):
                     dropped_at = time.monotonic() - start
                     break
                 r, _, _ = select.select([s], [], [], 0.05)
-                if r and s.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b"":
+                try:
+                    closed = bool(r) and s.recv(1, socket.MSG_PEEK | socket.MSG_DONTWAIT) == b""
+                except ConnectionResetError:
+                    closed = True  # the daemon closed with our unread bytes queued
+                if closed:
                     dropped_at = time.monotonic() - start
                     break
             s.close()
@@ -795,7 +799,8 @@ class TestT3Isolation(unittest.TestCase):
         conn.commit()
         conn.close()
         code = ("import sys; sys.path.insert(0, sys.argv[1]); from asudo import t3_threads; "
-                "print(repr(t3_threads._lookup_title(sys.argv[2], 't1', 4)))")
+                "import os; st = os.stat(sys.argv[2]); "
+                "print(repr(t3_threads._lookup_title(sys.argv[2], 't1', 4, (st.st_dev, st.st_ino))))")
         try:
             out = subprocess.run([sys.executable, "-I", "-c", code, os.path.join(REPO, "src"), evil],
                                  capture_output=True, text=True, timeout=10.0)

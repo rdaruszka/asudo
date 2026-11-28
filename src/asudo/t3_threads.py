@@ -219,19 +219,40 @@ def _helper_main(argv: list[str]) -> int:
         print(json.dumps({"title": None}))
         return 0
     try:
-        title = _lookup_title(f"/proc/self/fd/{fd}", thread_id, max_hops)
+        st = os.fstat(fd)
+        title = _lookup_title(f"/proc/self/fd/{fd}", thread_id, max_hops, (st.st_dev, st.st_ino))
     finally:
         os.close(fd)
     print(json.dumps({"title": title}))
     return 0
 
 
-def _lookup_title(path: str, thread_id: str, max_hops: int) -> str | None:
-    """Walk thread lineage to the root title. Runs only inside the helper child."""
+def _open_fds() -> dict[int, tuple[int, int]]:
+    """Map each currently open fd to its (st_dev, st_ino)."""
+    fds: dict[int, tuple[int, int]] = {}
+    for name in os.listdir("/proc/self/fd"):
+        try:
+            st = os.fstat(int(name))
+        except (OSError, ValueError):
+            continue  # e.g. the directory fd listdir itself used, now closed
+        fds[int(name)] = (st.st_dev, st.st_ino)
+    return fds
+
+
+def _lookup_title(path: str, thread_id: str, max_hops: int, expected: tuple[int, int]) -> str | None:
+    """Walk thread lineage to the root title. Runs only inside the helper child.
+
+    expected is the (st_dev, st_ino) of the verified database file; SQLite's
+    own descriptor must refer to exactly that file before any SQL runs.
+    """
     conn: sqlite3.Connection | None = None
     try:
         uri = f"file:{urllib.parse.quote(path)}?mode=ro&immutable=1"
+        before = _open_fds()
         conn = sqlite3.connect(uri, uri=True, timeout=0.0)
+        opened = [ident for fd, ident in _open_fds().items() if fd not in before]
+        if not opened or any(ident != expected for ident in opened):
+            return None
         calls = [0]
 
         def _progress() -> int:

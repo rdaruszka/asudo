@@ -10,6 +10,9 @@ from typing import Protocol
 
 from .protocol import format_duration, sanitize_display
 
+MAX_PENDING_NOTIFICATIONS = 4  # concurrent notify-send children (and reaper threads)
+NOTIFY_TIMEOUT = 10.0  # seconds before a hung notify-send is killed
+
 
 class Notifier(Protocol):
     def notify_cached_exec(
@@ -27,6 +30,7 @@ class DesktopNotifier:
 
     def __init__(self, binary: str | None = None) -> None:
         self._binary = binary or shutil.which("notify-send")
+        self._slots = threading.BoundedSemaphore(MAX_PENDING_NOTIFICATIONS)
 
     def notify_cached_exec(
         self,
@@ -58,6 +62,9 @@ class DesktopNotifier:
                 os.setgroups([gid])
                 os.setuid(uid)
 
+        # Best effort: when saturated (e.g. notify-send hanging), skip the toast.
+        if not self._slots.acquire(blocking=False):
+            return
         try:
             proc = subprocess.Popen(
                 [
@@ -76,6 +83,31 @@ class DesktopNotifier:
                 start_new_session=True,
             )
         except Exception:
+            self._slots.release()
             return
         # Reap in the background so finished toasts do not linger as zombies.
-        threading.Thread(target=proc.wait, daemon=True).start()
+        try:
+            threading.Thread(target=self._reap, args=(proc,), daemon=True).start()
+        except Exception:
+            # Thread exhaustion: kill now rather than leak an unreaped child.
+            try:
+                proc.kill()
+                proc.wait(timeout=1.0)
+            except Exception:
+                return  # not confirmed reaped: keep its slot so hung children stay bounded
+            self._slots.release()
+
+    def _reap(self, proc: subprocess.Popen[bytes]) -> None:
+        try:
+            try:
+                proc.wait(timeout=NOTIFY_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                proc.terminate()
+                try:
+                    proc.wait(timeout=1.0)
+                except subprocess.TimeoutExpired:
+                    proc.kill()
+                    proc.wait(timeout=1.0)
+        except Exception:
+            return  # not confirmed reaped: keep its slot so hung children stay bounded
+        self._slots.release()

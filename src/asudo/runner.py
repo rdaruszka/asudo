@@ -69,7 +69,8 @@ class ProcessGroup:
     def __init__(self, proc: subprocess.Popen[bytes]) -> None:
         self.proc = proc
         self.reaped = False
-        self._lock = threading.Lock()
+        self._terminating = False  # a terminate() sequence is mid-flight
+        self._lock = threading.Condition(threading.Lock())
         try:
             self._pidfd: int | None = os.pidfd_open(proc.pid)
         except (AttributeError, OSError):
@@ -104,9 +105,14 @@ class ProcessGroup:
 
     def reap(self, timeout: float | None = None) -> int | None:
         """Wait for exit and reap; returns the returncode, or None on timeout."""
+        deadline = None if timeout is None else time.monotonic() + timeout
         if not self.reaped and not self._wait_exited(timeout):
             return None
         with self._lock:
+            # Never reap mid-terminate(): its SIGKILL must still reach the group.
+            remaining = None if deadline is None else max(0.0, deadline - time.monotonic())
+            if not self._lock.wait_for(lambda: not self._terminating, remaining):
+                return None
             if not self.reaped:
                 self.proc.wait()
                 self.reaped = True
@@ -118,12 +124,23 @@ class ProcessGroup:
             os.close(self._pidfd)
 
     def terminate(self, grace: float = 2.0) -> None:
-        if self.reaped:
-            return
-        self.signal(signal.SIGTERM)
-        if self.reap(grace) is None:
+        with self._lock:
+            # Concurrent callers wait for the in-flight sequence instead of racing it.
+            self._lock.wait_for(lambda: not self._terminating)
+            if self.reaped:
+                return
+            self._terminating = True
+        try:
+            self.signal(signal.SIGTERM)
+            # Wait for the leader without reaping it: while it is unreaped its PGID
+            # stays reserved, so SIGKILL still reaches descendants that outlived it.
+            self._wait_exited(grace)
             self.signal(signal.SIGKILL)
-            self.reap(2.0)
+        finally:
+            with self._lock:
+                self._terminating = False
+                self._lock.notify_all()
+        self.reap(2.0)
 
 
 def run_command_streaming(
@@ -148,7 +165,14 @@ def run_command_streaming(
     )
 
     group = ProcessGroup(proc)
+    # Set once the client is gone and the process group has been terminated.
     disconnected = threading.Event()
+
+    def _abort() -> None:
+        try:
+            group.terminate()
+        finally:
+            disconnected.set()
 
     def _stdin_pump() -> None:
         assert proc.stdin is not None
@@ -176,8 +200,7 @@ def run_command_streaming(
             while True:
                 msg = recv_fn()
                 if msg is None:
-                    disconnected.set()
-                    group.terminate()
+                    _abort()
                     return
                 mtype = msg.get("type")
                 if mtype == "stdin" and stdin_open:
@@ -196,8 +219,7 @@ def run_command_streaming(
                     if sig in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
                         group.signal(sig)
         except (OSError, ValueError, ProtocolError):
-            disconnected.set()
-            group.terminate()
+            _abort()
         finally:
             try:
                 proc.stdin.close()
@@ -214,6 +236,10 @@ def run_command_streaming(
 
     try:
         while sel.get_map():
+            # Descendants that escaped the group may still hold stdout/stderr;
+            # stop streaming for a vanished client instead of pinning its slot.
+            if disconnected.is_set():
+                break
             for key, _ in sel.select(timeout=0.25):
                 stream: IO[bytes] = key.fileobj  # type: ignore[assignment]
                 chunk = os.read(stream.fileno(), 16384)
@@ -227,10 +253,11 @@ def run_command_streaming(
                         "data": base64.b64encode(chunk).decode("ascii"),
                     })
                 except OSError:
-                    disconnected.set()
-                    group.terminate()
+                    _abort()
                     return 130
     finally:
+        for key in list(sel.get_map().values()):
+            key.fileobj.close()  # type: ignore[union-attr]
         sel.close()
 
     returncode = group.reap()

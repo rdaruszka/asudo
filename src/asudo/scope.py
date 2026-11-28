@@ -5,6 +5,7 @@ from __future__ import annotations
 import errno
 import os
 import pwd
+import select
 import signal
 import socket
 import struct
@@ -127,6 +128,15 @@ def peer_still_alive(creds: PeerCreds) -> bool:
     """
     if creds.pidfd < 0:
         return True
+    # A pidfd polls readable once the process has exited, even while it is an
+    # unreaped zombie (which pidfd_send_signal(..., 0) still reports as alive).
+    try:
+        poller = select.poll()
+        poller.register(creds.pidfd, select.POLLIN)
+        if poller.poll(0):
+            return False
+    except OSError:
+        pass
     try:
         signal.pidfd_send_signal(creds.pidfd, 0)
     except ProcessLookupError:
@@ -184,7 +194,11 @@ def read_proc_info(pid: int, proc_root: str = "/proc") -> ProcInfo | None:
     env: dict[str, str] = {}
     try:
         with open(f"{proc_root}/{pid}/environ", "rb") as f:
-            env = parse_proc_environ(f.read(MAX_ENVIRON_BYTES))
+            raw = f.read(MAX_ENVIRON_BYTES)
+        if len(raw) >= MAX_ENVIRON_BYTES and not raw.endswith(b"\x00"):
+            # Hit the cap mid-entry: drop the truncated trailing variable.
+            raw = raw[: raw.rfind(b"\x00") + 1]
+        env = parse_proc_environ(raw)
     except OSError:
         pass
 

@@ -257,13 +257,23 @@ def main(raw_argv: list[str] | None = None) -> int:
             pass
 
     try:
-        _safe_send(req)
+        try:
+            _safe_send(req)
+        except OSError:
+            # The daemon may reject (e.g. over its client limit) and close before
+            # reading the request; its error frame is still waiting to be read.
+            pass
         stream = sock.makefile("rb")
         while True:
             try:
                 msg = recv_message(stream)
             except ProtocolError as exc:
                 print(f"asudo: protocol error: {exc}", file=sys.stderr)
+                return 1
+            except OSError as exc:
+                # e.g. reset by a daemon that closed with our request unread;
+                # any frame it delivered first has already been handled above.
+                print(f"asudo: connection to daemon lost: {exc}", file=sys.stderr)
                 return 1
             if msg is None:
                 return 130
