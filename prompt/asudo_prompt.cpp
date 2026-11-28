@@ -3,8 +3,12 @@
 // Communicates with asudo-daemon over private stdin/stdout NDJSON:
 //   stdin  -> {"type":"init","thread":"...","command":"...","reason":"...","fprint":true,"stdin":{...}}
 //   stdin  -> {"type":"status","state":"arming"|"ready"|"reading"|"retry"|"pw_failed"|"unavailable"|"matched"|"close","hint":"..."}
+//   stdout <- {"type":"shown"}            (once the HUD surface is mapped; gates fingerprint arming)
 //   stdout <- {"type":"password","value":"..."}
 //   stdout <- {"type":"cancel"}
+//
+// Exits non-zero without showing anything if the compositor lacks zwlr_layer_shell_v1,
+// so asudo-daemon falls back to Polkit instead of showing a non-grabbing window.
 
 #include <LayerShellQt/Window>
 
@@ -28,9 +32,13 @@
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
+#include <QWindow>
+
+#include <wayland-client.h>
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 #include <fcntl.h>
 #include <iostream>
 #include <string>
@@ -43,6 +51,27 @@ void emitJson(const QJsonObject &obj) {
     line.append('\n');
     ssize_t written = ::write(STDOUT_FILENO, line.constData(), static_cast<size_t>(line.size()));
     (void)written;
+}
+
+constexpr int kExitNoLayerShell = 3;
+
+// Probe the compositor's globals on a private connection for wlr-layer-shell support.
+bool compositorHasLayerShell() {
+    wl_display *display = wl_display_connect(nullptr);
+    if (!display) return false;
+    bool found = false;
+    static const wl_registry_listener listener = {
+        [](void *data, wl_registry *, uint32_t, const char *iface, uint32_t) {
+            if (std::strcmp(iface, "zwlr_layer_shell_v1") == 0) *static_cast<bool *>(data) = true;
+        },
+        [](void *, wl_registry *, uint32_t) {},
+    };
+    wl_registry *registry = wl_display_get_registry(display);
+    wl_registry_add_listener(registry, &listener, &found);
+    const bool ok = wl_display_roundtrip(display) >= 0;
+    wl_registry_destroy(registry);
+    wl_display_disconnect(display);
+    return ok && found;
 }
 
 QString escapeHtml(const QString &s) {
@@ -582,7 +611,21 @@ public:
         });
 
         m_pwEdit->installEventFilter(this);
+
+        // After a remote close mid-typing: keep the keyboard grab until typing stops,
+        // so the rest of the password is not delivered to the window underneath.
+        m_holdIdleTimer.setSingleShot(true);
+        connect(&m_holdIdleTimer, &QTimer::timeout, qApp, &QCoreApplication::quit);
+        m_holdMaxTimer.setSingleShot(true);
+        connect(&m_holdMaxTimer, &QTimer::timeout, qApp, &QCoreApplication::quit);
+
         adjustSize();
+    }
+
+    // Report {"type":"shown"} once the compositor has actually exposed the surface.
+    void watchExposure(QWindow *wh) {
+        m_window = wh;
+        wh->installEventFilter(this);
     }
 
     void focusPassword() {
@@ -590,6 +633,11 @@ public:
     }
 
     void handleDaemonStatus(const QString &state, const QString &hint) {
+        if (m_holding) return;
+        if (state == QStringLiteral("close") && !m_pwEdit->text().isEmpty()) {
+            beginCancelHold();
+            return;
+        }
         if (state == QStringLiteral("matched") || state == QStringLiteral("close")) {
             // Disappearing immediately is the confirmation
             m_done = true;
@@ -654,6 +702,34 @@ public:
 
 protected:
     bool eventFilter(QObject *obj, QEvent *ev) override {
+        if (m_holding) {
+            switch (ev->type()) {
+            case QEvent::KeyPress: {
+                const int key = static_cast<QKeyEvent *>(ev)->key();
+                if (key == Qt::Key_Return || key == Qt::Key_Enter || key == Qt::Key_Escape) {
+                    qApp->quit();
+                } else {
+                    m_holdIdleTimer.start(kHoldIdleMs);
+                }
+                return true;
+            }
+            case QEvent::KeyRelease:
+            case QEvent::ShortcutOverride:
+            case QEvent::InputMethod:
+                return true;
+            default:
+                break;
+            }
+        }
+        if (obj == m_window && ev->type() == QEvent::Expose && !m_shownSent) {
+            QTimer::singleShot(0, this, [this]() {
+                if (m_shownSent || !m_window || !m_window->isExposed()) return;
+                m_shownSent = true;
+                QJsonObject msg;
+                msg[QStringLiteral("type")] = QStringLiteral("shown");
+                emitJson(msg);
+            });
+        }
         if (obj == m_pwEdit && ev->type() == QEvent::KeyPress) {
             auto *ke = static_cast<QKeyEvent *>(ev);
             if (ke->key() == Qt::Key_Escape) {
@@ -678,6 +754,28 @@ protected:
     }
 
 private:
+    static constexpr int kHoldIdleMs = 1500;
+    static constexpr int kHoldMaxMs = 3000;
+
+    void beginCancelHold() {
+        m_done = true;
+        m_holding = true;
+        m_hintTimer.stop();
+        m_shakeTimer.stop();
+        m_shakeLayout->setContentsMargins(0, 0, 0, 0);
+        m_pwEdit->clear();
+        m_pwEdit->setEnabled(true);
+        m_pwEdit->setReadOnly(true);
+        m_pwEdit->setPlaceholderText(QStringLiteral("Request cancelled"));
+        m_fpWidget->setState(FingerprintWidget::State::Unavailable);
+        applyAuthBoxStyle(m_borderNormal);
+        m_pwEdit->setFocus();
+        // Swallow every key event application-wide while holding the grab.
+        qApp->installEventFilter(this);
+        m_holdIdleTimer.start(kHoldIdleMs);
+        m_holdMaxTimer.start(kHoldMaxMs);
+    }
+
     void applyAuthBoxStyle(const QString &borderCss) {
         m_authBox->setStyleSheet(QStringLiteral(
             "#authBox { background-color: %1; border: 1px solid %2; border-radius: 7px; }")
@@ -691,6 +789,11 @@ private:
 
     bool m_hasFprint = true;
     bool m_done = false;
+    bool m_holding = false;
+    bool m_shownSent = false;
+    QWindow *m_window = nullptr;
+    QTimer m_holdIdleTimer;
+    QTimer m_holdMaxTimer;
     int m_shakeStep = 0;
     QString m_borderNormal;
     QString m_borderError;
@@ -723,22 +826,35 @@ int main(int argc, char **argv) {
     const bool hasFprint = init.value(QStringLiteral("fprint")).toBool(true);
     const QJsonObject stdinInfo = init.value(QStringLiteral("stdin")).toObject();
 
+    // Without wlr-layer-shell the HUD cannot grab the keyboard; let the daemon use Polkit.
+    if (!compositorHasLayerShell()) {
+        std::fprintf(stderr, "asudo-prompt: compositor lacks zwlr_layer_shell_v1\n");
+        return kExitNoLayerShell;
+    }
+
     QApplication app(argc, argv);
+    if (QGuiApplication::platformName() != QStringLiteral("wayland")) {
+        std::fprintf(stderr, "asudo-prompt: not running on the Wayland platform plugin\n");
+        return kExitNoLayerShell;
+    }
 
     PromptHud hud(threadTitle, command, reason, hasFprint, stdinInfo);
 
     hud.winId();
-    if (QWindow *wh = hud.windowHandle()) {
-        if (auto *ls = LayerShellQt::Window::get(wh)) {
-            ls->setLayer(LayerShellQt::Window::LayerOverlay);
-            ls->setAnchors(LayerShellQt::Window::AnchorTop);
-            ls->setMargins(QMargins(0, 14, 0, 0));
-            ls->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
-            ls->setWantsToBeOnActiveScreen(true);
-            ls->setScope(QStringLiteral("asudo-prompt"));
-            ls->setCloseOnDismissed(true);
-        }
+    QWindow *wh = hud.windowHandle();
+    LayerShellQt::Window *ls = wh ? LayerShellQt::Window::get(wh) : nullptr;
+    if (!ls) {
+        std::fprintf(stderr, "asudo-prompt: LayerShellQt window unavailable\n");
+        return kExitNoLayerShell;
     }
+    ls->setLayer(LayerShellQt::Window::LayerOverlay);
+    ls->setAnchors(LayerShellQt::Window::AnchorTop);
+    ls->setMargins(QMargins(0, 14, 0, 0));
+    ls->setKeyboardInteractivity(LayerShellQt::Window::KeyboardInteractivityExclusive);
+    ls->setWantsToBeOnActiveScreen(true);
+    ls->setScope(QStringLiteral("asudo-prompt"));
+    ls->setCloseOnDismissed(true);
+    hud.watchExposure(wh);
 
     int flags = ::fcntl(STDIN_FILENO, F_GETFL, 0);
     if (flags >= 0) {

@@ -1,0 +1,11 @@
+#%PAM-1.0
+#
+# asudo: password-only verification for the asudo HUD.
+# asudo answers exactly one hidden password prompt; any module that asks
+# for echoed input (OTP, username, "press Enter") makes authentication fail.
+# Fingerprint auth is handled separately by asudo-fprint, not through PAM.
+
+auth      required   pam_unix.so
+account   required   pam_unix.so
+password  required   pam_deny.so
+session   required   pam_deny.so

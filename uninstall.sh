@@ -12,6 +12,7 @@ systemctl stop asudo.service 2>/dev/null || true
 rm -f /etc/systemd/system/asudo.socket
 rm -f /etc/systemd/system/asudo.service
 rm -f /usr/share/polkit-1/actions/local.asudo.policy
+rm -f /etc/pam.d/asudo
 rm -f /usr/local/bin/asudo
 rm -f /usr/local/libexec/asudo-daemon
 rm -f /usr/local/libexec/asudo-prompt
