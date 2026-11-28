@@ -1,7 +1,8 @@
 // asudo-prompt: Native Wayland top-center authentication HUD (Qt6 + LayerShellQt)
 //
 // Communicates with asudo-daemon over private stdin/stdout NDJSON:
-//   stdin  -> {"type":"init","thread":"...","command":"...","reason":"...","fprint":true,"stdin":{...}}
+//   stdin  -> {"type":"init","thread":"...","command":"...","cwd":"...","reason":"...","grant":"...",
+//              "fprint":true,"stdin":{...}}
 //   stdin  -> {"type":"status","state":"arming"|"ready"|"reading"|"retry"|"pw_failed"|"unavailable"|"matched"|"close","hint":"..."}
 //   stdout <- {"type":"shown"}            (once the HUD surface is mapped; gates fingerprint arming)
 //   stdout <- {"type":"password","value":"..."}
@@ -31,6 +32,9 @@
 #include <QPalette>
 #include <QPlainTextEdit>
 #include <QSocketNotifier>
+#include <QTextDocument>
+#include <QTextEdit>
+#include <QTextOption>
 #include <QTimer>
 #include <QVBoxLayout>
 #include <QWidget>
@@ -46,6 +50,7 @@
 #include <cstring>
 #include <fcntl.h>
 #include <iostream>
+#include <memory>
 #include <string>
 #include <sys/prctl.h>
 #include <sys/resource.h>
@@ -203,7 +208,68 @@ QString formatCommandHtml(const QString &cmd, const QColor &fg, const QColor &mu
             out += QStringLiteral("<span style=\"color:%1;\">%2</span>").arg(fgHex, esc);
         }
     }
-    return out;
+    // pre-wrap keeps runs of spaces (quoted args, paths) exactly as they execute while
+    // still letting the view wrap long lines.
+    return QStringLiteral("<div style=\"white-space:pre-wrap;\">%1</div>").arg(out);
+}
+
+// Read-only text box that wraps anywhere (long tokens, payloads and paths are never clipped),
+// grows with its content up to maxLines and then scrolls, so no part of the text can be hidden.
+class WrapView : public QTextEdit {
+public:
+    WrapView(const QFont &textFont, int maxLines, int margin, QWidget *parent = nullptr)
+        : QTextEdit(parent) {
+        setReadOnly(true);
+        setFrameStyle(QFrame::NoFrame);
+        setFont(textFont);
+        setFocusPolicy(Qt::NoFocus);
+        setTextInteractionFlags(Qt::TextSelectableByMouse);
+        setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
+        setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
+        setLineWrapMode(QTextEdit::WidgetWidth);
+        setWordWrapMode(QTextOption::WrapAtWordBoundaryOrAnywhere);
+        document()->setDocumentMargin(margin);
+        QSizePolicy sp(QSizePolicy::Expanding, QSizePolicy::Preferred);
+        sp.setHeightForWidth(true);
+        setSizePolicy(sp);
+        m_maxContentHeight = maxLines * QFontMetrics(textFont).lineSpacing() + 2 * margin;
+    }
+
+    bool hasHeightForWidth() const override { return true; }
+
+    int heightForWidth(int w) const override {
+        const int frame = 2 * frameWidth();
+        std::unique_ptr<QTextDocument> doc(document()->clone());
+        doc->setDefaultFont(font());
+        doc->setDefaultTextOption(document()->defaultTextOption());
+        doc->setDocumentMargin(document()->documentMargin());
+        doc->setTextWidth(qMax(1, w - frame));
+        const int contentH = static_cast<int>(std::ceil(doc->size().height()));
+        return qMin(contentH, m_maxContentHeight) + frame;
+    }
+
+    QSize sizeHint() const override {
+        const int w = QTextEdit::sizeHint().width();
+        return QSize(w, heightForWidth(w));
+    }
+
+    QSize minimumSizeHint() const override {
+        return QSize(40, QFontMetrics(font()).lineSpacing() + 2 * frameWidth());
+    }
+
+private:
+    int m_maxContentHeight = 0;
+};
+
+QString scrollBarCss(const QColor &muted) {
+    QColor handle = muted;
+    handle.setAlphaF(0.55);
+    return QStringLiteral(
+        "QScrollBar:vertical { width: 6px; background: transparent; margin: 3px 2px 3px 0; }"
+        "QScrollBar::handle:vertical { background: %1; border-radius: 2px; min-height: 16px; }"
+        "QScrollBar::add-line:vertical, QScrollBar::sub-line:vertical { height: 0; }"
+        "QScrollBar::add-page:vertical, QScrollBar::sub-page:vertical { background: transparent; }")
+        .arg(handle.name(QColor::HexArgb));
 }
 
 class FingerprintWidget : public QWidget {
@@ -558,7 +624,9 @@ class PromptHud : public QWidget {
 public:
     PromptHud(const QString &threadTitle,
               const QString &command,
+              const QString &cwd,
               const QString &reason,
+              const QString &grant,
               bool hasFprint,
               const QJsonObject &stdinInfo)
         : m_hasFprint(hasFprint) {
@@ -628,16 +696,13 @@ public:
         monoFont.setPointSizeF(qMax(9.5, headFont.pointSizeF()));
 
         const bool hasStdin = !stdinInfo.isEmpty();
+        constexpr int kCommandMaxLines = 8;
         if (!hasStdin) {
-            auto *cmdBox = new QLabel(m_card);
-            cmdBox->setWordWrap(true);
-            cmdBox->setTextFormat(Qt::RichText);
-            cmdBox->setTextInteractionFlags(Qt::TextSelectableByMouse);
-            cmdBox->setFont(monoFont);
-            cmdBox->setText(formatCommandHtml(command, fg, muted));
+            auto *cmdBox = new WrapView(monoFont, kCommandMaxLines, 7, m_card);
+            cmdBox->setHtml(formatCommandHtml(command, fg, muted));
             cmdBox->setStyleSheet(QStringLiteral(
-                "background-color: %1; border: 1px solid %2; border-radius: 7px; padding: 7px 10px;")
-                .arg(m_codeBgCss, m_borderNormal));
+                "QTextEdit { background-color: %1; border: 1px solid %2; border-radius: 7px; }")
+                .arg(m_codeBgCss, m_borderNormal) + scrollBarCss(muted));
             layout->addWidget(cmdBox);
         } else {
             auto *cmdWrap = new QFrame(m_card);
@@ -651,15 +716,13 @@ public:
 
             auto *topRow = new QWidget(cmdWrap);
             auto *topRowLayout = new QHBoxLayout(topRow);
-            topRowLayout->setContentsMargins(10, 7, 10, 7);
             topRowLayout->setSpacing(10);
 
-            auto *cmdLbl = new QLabel(topRow);
-            cmdLbl->setWordWrap(true);
-            cmdLbl->setTextFormat(Qt::RichText);
-            cmdLbl->setTextInteractionFlags(Qt::TextSelectableByMouse);
-            cmdLbl->setFont(monoFont);
-            cmdLbl->setText(formatCommandHtml(command, fg, muted));
+            topRowLayout->setContentsMargins(3, 0, 10, 0);
+            auto *cmdLbl = new WrapView(monoFont, kCommandMaxLines, 7, topRow);
+            cmdLbl->setHtml(formatCommandHtml(command, fg, muted));
+            cmdLbl->setStyleSheet(QStringLiteral("QTextEdit { background: transparent; border: none; }")
+                                  + scrollBarCss(muted));
             topRowLayout->addWidget(cmdLbl, 1);
 
             QString badgeText;
@@ -669,18 +732,21 @@ public:
             const bool stdinStreaming = stdinInfo.value(QStringLiteral("streaming")).toBool(false);
             const bool stdinTruncated = stdinInfo.value(QStringLiteral("truncated")).toBool(false);
 
+            const QString stdinKind = stdinStreaming ? QStringLiteral("live stdin") : QStringLiteral("stdin");
             if (!stdinText.isEmpty()) {
-                badgeText = QStringLiteral("%1%2 %3 \u00b7 stdin")
+                badgeText = QStringLiteral("%1%2 %3 \u00b7 %4")
                                 .arg(stdinLines)
-                                .arg(stdinTruncated ? QStringLiteral("+") : QString())
-                                .arg(stdinLines == 1 ? QStringLiteral("line") : QStringLiteral("lines"));
+                                .arg(stdinTruncated || stdinStreaming ? QStringLiteral("+") : QString())
+                                .arg(stdinLines == 1 ? QStringLiteral("line") : QStringLiteral("lines"))
+                                .arg(stdinKind);
             } else if (stdinBinary) {
                 const qint64 bytes = stdinInfo.value(QStringLiteral("bytes")).toInteger(0);
-                badgeText = QStringLiteral("%1%2 \u00b7 binary stdin")
+                badgeText = QStringLiteral("%1%2 \u00b7 binary %3")
                                 .arg(formatBytes(bytes))
-                                .arg(stdinTruncated ? QStringLiteral("+") : QString());
-            } else if (stdinStreaming) {
-                badgeText = QStringLiteral("streaming \u00b7 stdin");
+                                .arg(stdinTruncated || stdinStreaming ? QStringLiteral("+") : QString())
+                                .arg(stdinKind);
+            } else {
+                badgeText = stdinKind;
             }
 
             if (!badgeText.isEmpty()) {
@@ -734,18 +800,22 @@ public:
                 editor->setFixedHeight(visibleLines * linePx + 4);
                 previewLayout->addWidget(editor);
 
-                if (stdinLines > 5 || stdinTruncated) {
-                    const int extra = qMax(0, stdinLines - 5);
-                    QString hint;
-                    if (extra > 0) {
-                        hint = QStringLiteral("+ %1%2 more %3 (scroll to inspect)")
-                                   .arg(extra)
-                                   .arg(stdinTruncated ? QStringLiteral("+") : QString())
-                                   .arg(extra == 1 ? QStringLiteral("line") : QStringLiteral("lines"));
-                    } else {
-                        hint = QStringLiteral("truncated at preview limit (scroll to inspect)");
-                    }
-                    auto *moreLbl = new QLabel(hint, previewBox);
+                // "lines" counts only what the preview holds, so extra lines are scrollable.
+                // "truncated" means the 16,384-char preview cap cut stdin off: those chars are
+                // not shown anywhere. A live stream additionally gets its own warning below.
+                QStringList hints;
+                const int extra = qMax(0, stdinLines - 5);
+                if (extra > 0) {
+                    hints << QStringLiteral("+ %1 more %2 (scroll to inspect)")
+                                 .arg(extra)
+                                 .arg(extra == 1 ? QStringLiteral("line") : QStringLiteral("lines"));
+                }
+                if (stdinTruncated) {
+                    hints << QStringLiteral("Preview truncated at 16,384 chars \u2014 remaining stdin is not shown");
+                }
+                if (!hints.isEmpty()) {
+                    auto *moreLbl = new QLabel(hints.join(QStringLiteral("\n")), previewBox);
+                    moreLbl->setWordWrap(true);
                     QFont moreFont = font();
                     moreFont.setPointSizeF(qMax(8.0, headFont.pointSizeF() - 1.5));
                     moreLbl->setFont(moreFont);
@@ -758,7 +828,64 @@ public:
                 cmdWrapLayout->addWidget(previewBox);
             }
 
+            if (stdinStreaming) {
+                auto *liveSep = new QFrame(cmdWrap);
+                liveSep->setFixedHeight(1);
+                liveSep->setStyleSheet(QStringLiteral("background-color: %1;").arg(m_borderNormal));
+                cmdWrapLayout->addWidget(liveSep);
+
+                auto *liveLbl = new QLabel(
+                    QStringLiteral("\u26a0 Live stream \u2014 more stdin arrives after approval and is not shown here"),
+                    cmdWrap);
+                liveLbl->setWordWrap(true);
+                QFont liveFont = font();
+                liveFont.setPointSizeF(qMax(8.0, headFont.pointSizeF() - 1.0));
+                liveFont.setWeight(QFont::DemiBold);
+                liveLbl->setFont(liveFont);
+                liveLbl->setContentsMargins(10, 5, 10, 6);
+                liveLbl->setStyleSheet(QStringLiteral("color: #f59e0b;"));
+                cmdWrapLayout->addWidget(liveLbl);
+            }
+
             layout->addWidget(cmdWrap);
+        }
+
+        // Row 2b: effective working directory (always shown) and what approval grants.
+        QFont metaFont = font();
+        metaFont.setPointSizeF(qMax(8.0, headFont.pointSizeF() - 1.5));
+        {
+            auto *cwdRow = new QWidget(m_card);
+            auto *cwdLayout = new QHBoxLayout(cwdRow);
+            cwdLayout->setContentsMargins(0, 0, 0, 0);
+            cwdLayout->setSpacing(6);
+
+            auto *cwdTag = new QLabel(QStringLiteral("in"), cwdRow);
+            cwdTag->setFont(metaFont);
+            cwdTag->setStyleSheet(QStringLiteral("color: %1;").arg(muted.name(QColor::HexArgb)));
+            cwdLayout->addWidget(cwdTag, 0, Qt::AlignTop);
+
+            QFont cwdFont = monoFont;
+            cwdFont.setPointSizeF(qMax(8.0, monoFont.pointSizeF() - 1.0));
+            auto *cwdView = new WrapView(cwdFont, 3, 0, cwdRow);
+            cwdView->setPlainText(cwd.isEmpty() ? QStringLiteral("(unknown)") : cwd);
+            QColor cwdFg = fg;
+            cwdFg.setAlphaF(0.85);
+            cwdView->setStyleSheet(QStringLiteral("QTextEdit { background: transparent; border: none; color: %1; }")
+                                       .arg(cwdFg.name(QColor::HexArgb)) + scrollBarCss(muted));
+            cwdLayout->addWidget(cwdView, 1);
+            layout->addWidget(cwdRow);
+        }
+        if (!grant.trimmed().isEmpty()) {
+            const bool grantsLease = grant.startsWith(QStringLiteral("Grants"));
+            QColor grantCol = grantsLease ? pal.color(QPalette::Highlight) : muted;
+            if (!grantCol.isValid()) grantCol = fg;
+            auto *grantLbl = new QLabel(grant.trimmed(), m_card);
+            grantLbl->setWordWrap(true);
+            QFont grantFont = metaFont;
+            if (grantsLease) grantFont.setWeight(QFont::DemiBold);
+            grantLbl->setFont(grantFont);
+            grantLbl->setStyleSheet(QStringLiteral("color: %1;").arg(grantCol.name(QColor::HexArgb)));
+            layout->addWidget(grantLbl);
         }
 
         // Row 3 (2C unified auth box): wrapped in a shake container for horizontal feedback
@@ -847,6 +974,10 @@ public:
         connect(&m_holdMaxTimer, &QTimer::timeout, qApp, &QCoreApplication::quit);
 
         adjustSize();
+        // Size the fixed-width window from height-for-width so wrapped command / cwd text fits.
+        if (QLayout *lay = this->layout(); lay && lay->hasHeightForWidth()) {
+            resize(width(), lay->totalHeightForWidth(width()));
+        }
     }
 
     // Report {"type":"shown"} once the compositor has actually exposed the surface.
@@ -1061,7 +1192,9 @@ int main(int argc, char **argv) {
     const QJsonObject init = doc.object();
     const QString threadTitle = init.value(QStringLiteral("thread")).toString(QStringLiteral("asudo"));
     const QString command = init.value(QStringLiteral("command")).toString();
+    const QString cwd = init.value(QStringLiteral("cwd")).toString();
     const QString reason = init.value(QStringLiteral("reason")).toString();
+    const QString grant = init.value(QStringLiteral("grant")).toString();
     const bool hasFprint = init.value(QStringLiteral("fprint")).toBool(true);
     const QJsonObject stdinInfo = init.value(QStringLiteral("stdin")).toObject();
 
@@ -1087,7 +1220,7 @@ int main(int argc, char **argv) {
         }
     }
 
-    PromptHud hud(threadTitle, command, reason, hasFprint, stdinInfo);
+    PromptHud hud(threadTitle, command, cwd, reason, grant, hasFprint, stdinInfo);
 
     hud.winId();
     QWindow *wh = hud.windowHandle();

@@ -59,11 +59,15 @@ class LeaseStore:
             lease.uses += 1
             return max(0.0, lease.expires_at - now)
 
+    def effective_ttl(self, ttl_override: int | None = None) -> int:
+        """Initial lease duration a grant with ttl_override would receive."""
+        if ttl_override is None:
+            return self.ttl
+        return max(1, min(int(ttl_override), self.ttl))
+
     def grant(self, key: ScopeKey, label: str, ttl_override: int | None = None) -> float:
         """Create or reset a lease for key and return seconds remaining."""
-        effective_ttl = self.ttl
-        if ttl_override is not None:
-            effective_ttl = max(1, min(int(ttl_override), self.ttl))
+        effective_ttl = self.effective_ttl(ttl_override)
         with self._lock:
             now = self._clock()
             expires_at = now + effective_ttl

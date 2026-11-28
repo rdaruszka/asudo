@@ -21,7 +21,7 @@ from typing import Callable
 from . import DEFAULT_AUTH_TIMEOUT
 from .pam_auth import configured_pam_service, is_admin_user, verify_pam_password
 from .polkit_auth import Authorizer, PolkitAuthorizer
-from .protocol import sanitize_display
+from .protocol import MAX_COMMAND_DISPLAY, MAX_CWD_DISPLAY, MAX_LABEL_DISPLAY, sanitize_display
 from .scope import CallerScope, PeerCreds, ProcInfo, get_peer_creds, parse_proc_stat, walk_ancestry
 
 LOG = logging.getLogger("asudo.prompt_auth")
@@ -567,6 +567,7 @@ class NativePromptAuthorizer:
         reason: str,
         cancellation_id: str | None = None,
         stdin_preview: dict[str, object] | None = None,
+        grant_scope: str = "",
     ) -> bool:
         if not self._admin_check(scope.username, scope.creds.uid):
             LOG.warning("User %s (uid=%d) is not in an admin group", scope.username, scope.creds.uid)
@@ -612,8 +613,10 @@ class NativePromptAuthorizer:
                         outcome = self._run_hud(
                             scope,
                             command_display,
+                            cwd,
                             reason,
                             stdin_preview,
+                            grant_scope,
                             wayland_env,
                             cancel_evt,
                             wayland_fd=wayland_fd,
@@ -632,7 +635,13 @@ class NativePromptAuthorizer:
                     return False
                 try:
                     return self.fallback.authorize(
-                        scope, command_display, cwd, reason, cancellation_id, stdin_preview=stdin_preview
+                        scope,
+                        command_display,
+                        cwd,
+                        reason,
+                        cancellation_id,
+                        stdin_preview=stdin_preview,
+                        grant_scope=grant_scope,
                     )
                 finally:
                     self._last_prompt_close[uid] = time.monotonic()
@@ -647,8 +656,10 @@ class NativePromptAuthorizer:
         self,
         scope: CallerScope,
         command_display: str,
+        cwd: str,
         reason: str,
         stdin_preview: dict[str, object] | None,
+        grant_scope: str,
         wayland_env: dict[str, str],
         cancel_evt: threading.Event,
         wayland_fd: int | None = None,
@@ -756,9 +767,11 @@ class NativePromptAuthorizer:
 
         init_payload: dict[str, object] = {
             "type": "init",
-            "thread": sanitize_display(scope.label, max_len=100),
-            "command": sanitize_display(command_display, max_len=300),
+            "thread": sanitize_display(scope.label, max_len=MAX_LABEL_DISPLAY),
+            "command": sanitize_display(command_display, max_len=MAX_COMMAND_DISPLAY),
+            "cwd": sanitize_display(cwd, max_len=MAX_CWD_DISPLAY),
             "reason": sanitize_display(reason, max_len=160),
+            "grant": sanitize_display(grant_scope, max_len=100),
             "fprint": fprint_enabled,
         }
         if stdin_preview:

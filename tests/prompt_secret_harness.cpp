@@ -250,7 +250,14 @@ int main(int argc, char **argv) {
         gPatterns[2] = pattern(kAstral32);
     }
     QApplication app(argc, argv);
-    auto *hud = new PromptHud(QStringLiteral("t"), QStringLiteral("id"), QStringLiteral("r"), false, QJsonObject());
+    auto *hud = new PromptHud(
+        QStringLiteral("t"),
+        QStringLiteral("id"),
+        QStringLiteral("/tmp"),
+        QStringLiteral("r"),
+        QStringLiteral("This command only"),
+        false,
+        QJsonObject());
     auto *edit = hud->findChild<QLineEdit *>();
     if (!edit) return 3;
 

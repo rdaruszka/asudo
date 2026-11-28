@@ -13,6 +13,7 @@ import socket
 import sys
 import threading
 import time
+import unicodedata
 import uuid
 from typing import Any, Callable
 
@@ -28,7 +29,7 @@ from .leases import LeaseStore
 from .notify import DesktopNotifier, Notifier
 from .polkit_auth import Authorizer, PolkitAuthorizer
 from .prompt_auth import NativePromptAuthorizer
-from .protocol import ProtocolError, format_command, recv_message, send_message
+from .protocol import ProtocolError, format_command, format_grant_scope, recv_message, send_message
 from .runner import build_root_env, run_command_streaming
 from .scope import CallerScope, PeerCreds, ScopeKey, get_peer_creds, resolve_scope
 
@@ -53,22 +54,57 @@ def build_stdin_preview(data: bytes, stdin_eof: bool) -> dict[str, object] | Non
         if not stdin_eof:
             return {"streaming": True}
         return None
+    binary: dict[str, object] = {"binary": True, "bytes": len(data), "truncated": False}
+    if not stdin_eof:
+        binary["streaming"] = True
     if b"\x00" in data:
-        return {"binary": True, "bytes": len(data), "truncated": not stdin_eof}
+        return binary
     try:
         text = data.decode("utf-8")
     except UnicodeDecodeError:
-        return {"binary": True, "bytes": len(data), "truncated": not stdin_eof}
-    trimmed = text.rstrip("\n")
+        return binary
+    # Normalize CRLF and bare CR to LF before stripping Cc/Cf so interpreters like
+    # python3/node that treat bare CR as a line terminator cannot disguise payloads
+    # as trailing comment text on a single line.
+    normalized = text.replace("\r\n", "\n").replace("\r", "\n")
+    filtered = "".join(
+        ch for ch in normalized
+        if ch in "\n\t" or unicodedata.category(ch) not in ("Cc", "Cf")
+    )
+    trimmed = filtered.rstrip("\n")
     if not trimmed:
-        return None
-    lines = trimmed.splitlines()
-    truncated = (not stdin_eof) or len(trimmed) > MAX_PREVIEW_CHARS
-    return {
-        "text": trimmed[:MAX_PREVIEW_CHARS],
-        "lines": len(lines),
-        "truncated": truncated,
+        if len(filtered) != len(normalized):
+            # Only non-printable characters were supplied: still report them as stdin.
+            return binary
+        # Never hide the stdin badge while more data may still arrive after approval.
+        return None if stdin_eof else {"streaming": True}
+    shown = trimmed[:MAX_PREVIEW_CHARS]
+    preview: dict[str, object] = {
+        "text": shown,
+        # Lines actually present in the (scrollable) preview, not past the preview cap.
+        "lines": len(shown.splitlines()),
+        # Preview cap reached; live streaming is reported separately via "streaming".
+        "truncated": len(trimmed) > MAX_PREVIEW_CHARS,
     }
+    if not stdin_eof:
+        preview["streaming"] = True
+    return preview
+
+
+def resolve_effective_cwd(pid: int, requested: str, proc_root: str = "/proc") -> str:
+    """Return the caller's kernel-reported cwd, falling back to the resolved requested path.
+
+    The kernel view (/proc/<pid>/cwd) cannot be forged by the client, so the directory
+    shown for approval is the one the command actually runs in.
+
+    Raises ValueError for a requested path containing NUL.
+    """
+    if "\x00" in requested:
+        raise ValueError("Working directory contains a NUL byte")
+    try:
+        return os.readlink(f"{proc_root}/{pid}/cwd")
+    except OSError:
+        return os.path.realpath(requested or "/")
 
 
 class AsudoDaemon:
@@ -207,6 +243,7 @@ class AsudoDaemon:
         cwd: str,
         reason: str,
         stdin_preview: dict[str, object] | None = None,
+        grant_scope: str = "",
     ) -> bool:
         cancel_id = f"asudo-{uuid.uuid4().hex}"
         auth_done = threading.Event()
@@ -240,6 +277,7 @@ class AsudoDaemon:
                 reason=reason,
                 cancellation_id=cancel_id,
                 stdin_preview=stdin_preview,
+                grant_scope=grant_scope,
             )
             return authorized and not client_disconnected.is_set()
         finally:
@@ -258,7 +296,12 @@ class AsudoDaemon:
             return
 
         op = req.get("op", "exec")
-        cwd = req.get("cwd") if isinstance(req.get("cwd"), str) else "/"
+        requested_cwd = req.get("cwd") if isinstance(req.get("cwd"), str) else "/"
+        try:
+            cwd = resolve_effective_cwd(creds.pid, requested_cwd)
+        except ValueError as exc:
+            send_message(conn, {"type": "error", "message": f"Invalid working directory: {exc}", "code": 2})
+            return
 
         try:
             scope = self._resolve_scope(creds, cwd)
@@ -324,6 +367,10 @@ class AsudoDaemon:
 
         stdin_preview = build_stdin_preview(prefetched_stdin, stdin_eof)
         cmd_display = format_command(argv)
+        grant_scope = format_grant_scope(
+            None if once else self.leases.effective_ttl(ttl_override),
+            self.leases.max_ttl,
+        )
 
         # Serialize auth checks per agent scope so parallel first-run commands don't spawn duplicate popups
         cached = False
@@ -348,6 +395,7 @@ class AsudoDaemon:
                         cwd=cwd,
                         reason=reason,
                         stdin_preview=stdin_preview,
+                        grant_scope=grant_scope,
                     )
                 except Exception as exc:
                     LOG.warning("Polkit error uid=%d scope=%r: %s", creds.uid, scope.label, exc)
