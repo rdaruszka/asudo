@@ -26,6 +26,23 @@ ORCHESTRATOR_COMMS = frozenset({
     "t3code",
 })
 
+# Session managers / subreapers that adopt orphaned (double-forked) processes.
+# They are shared by unrelated processes, so they must never anchor a lease.
+SESSION_MANAGER_COMMS = frozenset({
+    "systemd",
+    "init",
+    "upstart",
+    "runit",
+    "runsv",
+    "s6-svscan",
+    "s6-supervise",
+    "dinit",
+    "tini",
+    "dumb-init",
+})
+
+T3_THREAD_ENV_KEY = "T3CODE_THREAD_ID"
+
 THREAD_ENV_KEYS = (
     "T3CODE_THREAD_ID",
     "ANTIGRAVITY_CONVERSATION_ID",
@@ -163,12 +180,17 @@ def is_anchor_alive(
     return info is not None and info.starttime == anchor_starttime
 
 
-def _extract_thread_id(env: dict[str, str]) -> str:
+def _extract_thread_id(env: dict[str, str]) -> tuple[str, str]:
+    """Return (env_key, thread_id) for the first thread env var present, or ("", "")."""
     for key in THREAD_ENV_KEYS:
         val = env.get(key, "").strip()
         if val:
-            return val
-    return ""
+            return key, val
+    return "", ""
+
+
+def _is_session_manager(proc: ProcInfo) -> bool:
+    return proc.pid <= 1 or proc.comm.lower() in SESSION_MANAGER_COMMS
 
 
 def _lookup_username(uid: int) -> str:
@@ -189,7 +211,8 @@ def resolve_scope(
     Priority:
       1. Highest ancestor carrying a thread/conversation env var (e.g. T3CODE_THREAD_ID).
          Reading from the highest ancestor prevents ephemeral child shells from
-         spoofing another thread's ID.
+         spoofing another thread's ID. A T3 thread title is only resolved when that
+         ancestor runs under t3code; otherwise the label is marked unverified.
       2. Highest ancestor matching a known agent harness binary (claude, codex, etc.),
          or direct child of a known orchestrator (t3code).
       3. Direct parent process (e.g. interactive terminal shell testing asudo).
@@ -201,14 +224,28 @@ def resolve_scope(
     caller = chain[0]
     username = _lookup_username(creds.uid)
 
+    # Never look at or above a session manager / subreaper (systemd --user, init, ...):
+    # orphaned or double-forked processes reparented to it would otherwise all share it
+    # as a single common lease anchor.
+    for idx, proc in enumerate(chain):
+        if idx > 0 and _is_session_manager(proc):
+            chain = chain[:idx]
+            break
+
     # 1. Highest ancestor with a thread ID (closest to orchestrator, not forgeable by subshells)
     anchor: ProcInfo | None = None
     thread_id = ""
-    for proc in reversed(chain):
-        tid = _extract_thread_id(proc.environ)
+    thread_verified = False
+    t3_unverified = False
+    for idx in range(len(chain) - 1, -1, -1):
+        env_key, tid = _extract_thread_id(chain[idx].environ)
         if tid:
-            anchor = proc
+            anchor = chain[idx]
             thread_id = tid
+            if env_key == T3_THREAD_ENV_KEY:
+                # Only trust a T3 thread ID (and its title) when the carrier runs under t3code.
+                thread_verified = any(p.comm.lower() in ORCHESTRATOR_COMMS for p in chain[idx + 1 :])
+                t3_unverified = not thread_verified
             break
 
     # 2. Direct child of a known orchestrator (e.g. harness under t3code)
@@ -226,21 +263,24 @@ def resolve_scope(
                 anchor = proc
                 break
 
-    # 4. Fallback: parent shell/process (or caller itself if parent unavailable)
+    # 4. Fallback: parent shell/process (or caller itself if parent unavailable / a session manager)
     if anchor is None:
         anchor = chain[1] if len(chain) > 1 else caller
 
     harness = sanitize_display(anchor.comm, max_len=32) or "agent"
-    thread_title = title_resolver(creds.uid, thread_id) if thread_id else None
+    thread_title = title_resolver(creds.uid, thread_id) if thread_verified else None
 
+    cwd_base = sanitize_display(os.path.basename(cwd.rstrip("/")) if cwd else "", max_len=40)
     if thread_title:
         label = thread_title
-    else:
-        cwd_base = sanitize_display(os.path.basename(cwd.rstrip("/")) if cwd else "", max_len=40)
+    elif t3_unverified:
+        label = f"{harness} pid {anchor.pid} \u00b7 unverified T3 thread"
         if cwd_base:
-            label = f"{harness} ({cwd_base})"
-        else:
-            label = harness
+            label += f" ({cwd_base})"
+    elif cwd_base:
+        label = f"{harness} ({cwd_base})"
+    else:
+        label = harness
 
     key = ScopeKey(
         uid=creds.uid,

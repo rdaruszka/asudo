@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import base64
 import os
+import re
 import selectors
 import signal
 import subprocess
@@ -19,15 +20,11 @@ SAFE_ENV_KEYS = frozenset({
     "LANGUAGE",
     "NO_COLOR",
     "FORCE_COLOR",
-    "HTTP_PROXY",
-    "HTTPS_PROXY",
-    "NO_PROXY",
-    "ALL_PROXY",
-    "http_proxy",
-    "https_proxy",
-    "no_proxy",
-    "all_proxy",
 })
+
+_ENV_KEY_RE = re.compile(r"[A-Za-z_][A-Za-z0-9_]*")
+_TERM_RE = re.compile(r"[A-Za-z0-9_.+-]{1,64}")
+_LOCALE_RE = re.compile(r"[A-Za-z0-9_.@:-]{1,64}")
 
 ROOT_PATH = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
 
@@ -48,8 +45,17 @@ def build_root_env(client_env: dict[str, str] | None, scope: CallerScope) -> dic
         for key, value in client_env.items():
             if not isinstance(key, str) or not isinstance(value, str):
                 continue
-            if key in SAFE_ENV_KEYS or key.startswith("LC_"):
-                env[key] = value
+            if not _ENV_KEY_RE.fullmatch(key) or "\x00" in value:
+                continue
+            if not (key in SAFE_ENV_KEYS or key.startswith("LC_")):
+                continue
+            if key == "TERM" and not _TERM_RE.fullmatch(value):
+                continue
+            if (key in ("LANG", "LANGUAGE") or key.startswith("LC_")) and (
+                not _LOCALE_RE.fullmatch(value) or ".." in value
+            ):
+                continue
+            env[key] = value
     return env
 
 

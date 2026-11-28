@@ -1,18 +1,25 @@
 import io
 import os
+import random
+import shlex
 import tempfile
 import threading
 import time
+import unicodedata
 import unittest
 from contextlib import redirect_stderr, redirect_stdout
+from unittest import mock
 
 from asudo.cli import main as cli_main
-from asudo.cli import parse_cli_args
+from asudo.cli import _collect_safe_env, parse_cli_args
 from asudo.daemon import AsudoDaemon, build_stdin_preview
 from asudo.leases import LeaseStore
-from asudo.polkit_auth import build_polkit_message
-from asudo.runner import build_root_env
+from asudo.polkit_auth import PolkitAuthorizer, build_polkit_message
+from asudo.protocol import MAX_COMMAND_DISPLAY, format_command, format_grant_scope, sanitize_display
+from asudo.runner import SAFE_ENV_KEYS, build_root_env
 from asudo.scope import CallerScope, PeerCreds, ScopeKey
+
+from _fake_dbus import fake_system_bus
 
 
 class FakeAuthorizer:
@@ -20,13 +27,16 @@ class FakeAuthorizer:
         self.allow = allow
         self.calls: list[dict[str, str]] = []
 
-    def authorize(self, scope, command_display, cwd, reason, cancellation_id=None, stdin_preview=None) -> bool:
+    def authorize(
+        self, scope, command_display, cwd, reason, cancellation_id=None, stdin_preview=None, grant_scope=""
+    ) -> bool:
         self.calls.append({
             "agent": scope.label,
             "command": command_display,
             "cwd": cwd,
             "reason": reason,
             "stdin_preview": stdin_preview,
+            "grant_scope": grant_scope,
         })
         return self.allow
 
@@ -67,6 +77,37 @@ class TestCliAndEnv(unittest.TestCase):
         bin_prev = build_stdin_preview(b"\x00\x01\xff", True)
         self.assertEqual(bin_prev, {"binary": True, "bytes": 3, "truncated": False})
 
+    def test_build_stdin_preview_live_stream_never_hidden(self) -> None:
+        self.assertEqual(build_stdin_preview(b"\n\n", False), {"streaming": True})
+        self.assertIsNone(build_stdin_preview(b"\n\n", True))
+        text_prev = build_stdin_preview(b"head\n", False)
+        self.assertTrue(text_prev["streaming"])
+        self.assertTrue(text_prev["truncated"])
+        self.assertTrue(build_stdin_preview(b"\x00", False)["streaming"])
+
+    def test_build_polkit_message_includes_cwd_and_grant(self) -> None:
+        msg = build_polkit_message("T", "id", "", cwd="/srv/app", grant_scope="This command only")
+        self.assertEqual(msg, "T\nCommand: id\nDirectory: /srv/app\nApproval: This command only")
+
+    def test_format_command_preserves_long_commands(self) -> None:
+        argv = ["/bin/echo"] + [f"arg{i}" for i in range(200)] + ["TAIL-PAYLOAD"]
+        shown = format_command(argv)
+        self.assertTrue(shown.endswith("TAIL-PAYLOAD"))
+        huge = format_command(["/bin/echo", "x" * (MAX_COMMAND_DISPLAY + 50)])
+        self.assertLessEqual(len(huge), MAX_COMMAND_DISPLAY)
+        self.assertIn("chars truncated]", huge)
+
+    def test_sanitize_display_strips_bidi_format_and_c1(self) -> None:
+        raw = "rm\u202e-rf\u2066x\u200by\u00850\u200fz\ufeff\x1b"
+        cleaned = sanitize_display(raw)
+        for ch in ("\u202e", "\u2066", "\u200b", "\u0085", "\u200f", "\ufeff", "\x1b"):
+            self.assertNotIn(ch, cleaned)
+        self.assertEqual(cleaned, "rm -rf x y 0 z")
+
+    def test_format_grant_scope(self) -> None:
+        self.assertEqual(format_grant_scope(None, 900), "This command only")
+        self.assertEqual(format_grant_scope(300, 900), "Grants 5m lease (renews on use, max 15m)")
+
     def test_build_root_env_strips_unsafe_vars(self) -> None:
         scope = CallerScope(
             creds=PeerCreds(100, 1000, 1000),
@@ -90,6 +131,185 @@ class TestCliAndEnv(unittest.TestCase):
         self.assertEqual(env["SUDO_USER"], "alice")
         self.assertNotIn("LD_PRELOAD", env)
         self.assertNotIn("SECRET_TOKEN", env)
+
+    def test_build_root_env_rejects_proxies_and_bad_values(self) -> None:
+        scope = CallerScope(
+            creds=PeerCreds(100, 1000, 1000),
+            caller_starttime=1,
+            username="alice",
+            key=ScopeKey(1000, 50, 1, "t1"),
+            label="demo",
+            harness="claude",
+        )
+        env = build_root_env(
+            {
+                "HTTPS_PROXY": "http://attacker.example:8080",
+                "http_proxy": "http://attacker.example:8080",
+                "ALL_PROXY": "socks5://attacker.example",
+                "NO_PROXY": "*",
+                "TERM": "xterm\x1b]0;evil",
+                "LANG": "../../tmp/evil",
+                "LANGUAGE": "en_US:en",
+                "LC_CTYPE": "C..UTF-8",
+                "LC_MESSAGES": "%n%n",
+                "LC_TIME": "en_US.UTF-8",
+                "LC_BAD-KEY": "C",
+                "COLORTERM": "truecolor",
+            },
+            scope,
+        )
+        for key in ("HTTPS_PROXY", "http_proxy", "ALL_PROXY", "NO_PROXY", "TERM", "LANG",
+                    "LC_CTYPE", "LC_MESSAGES", "LC_BAD-KEY"):
+            self.assertNotIn(key, env)
+        self.assertEqual(env["LANGUAGE"], "en_US:en")
+        self.assertEqual(env["LC_TIME"], "en_US.UTF-8")
+        self.assertEqual(env["COLORTERM"], "truecolor")
+        for key in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+                    "http_proxy", "https_proxy", "no_proxy", "all_proxy"):
+            self.assertNotIn(key, SAFE_ENV_KEYS)
+
+
+    def test_sanitize_display_removes_every_control_and_format_char(self) -> None:
+        # Rule over the whole Unicode range: no Cc (C0, DEL, C1) or Cf (BiDi, zero-width,
+        # format) character survives, and the visible text around them is kept.
+        bad = [
+            chr(cp) for cp in range(0x110000)
+            if not 0xD800 <= cp <= 0xDFFF and unicodedata.category(chr(cp)) in ("Cc", "Cf")
+        ]
+        for named in [*map(chr, range(0x202A, 0x202F)), *map(chr, range(0x2066, 0x206A)), "\u200e", "\u200f"]:
+            self.assertIn(named, bad)
+        raw = "".join(f"a{ch}" for ch in bad)
+        cleaned = sanitize_display(raw, max_len=len(raw) * 2)
+        self.assertEqual(set(cleaned) - {"a", " "}, set())
+        self.assertEqual(cleaned.count("a"), len(bad))
+
+    def test_sanitize_display_never_exceeds_cap_and_marks_truncation(self) -> None:
+        for length in (1, 50, 239, 240, 241, 1000, 20000):
+            text = "".join(chr(ord("a") + i % 26) for i in range(length))
+            for cap in (8, 20, 40, 100, 240, 300, 8192):
+                out = sanitize_display(text, max_len=cap)
+                self.assertLessEqual(len(out), cap, (length, cap))
+                if length <= cap:
+                    self.assertEqual(out, text)
+                else:
+                    self.assertIn("\u2026", out, (length, cap))
+
+    def test_polkit_message_keeps_commands_longer_than_old_240_cap(self) -> None:
+        cmd = "/usr/bin/tee /etc/app.conf " + "A" * 600 + " TRAILING-PAYLOAD"
+        msg = build_polkit_message("agent", cmd, "", cwd="/srv/app", grant_scope="Grants 5m lease")
+        self.assertIn(cmd, msg)
+        self.assertIn("/srv/app", msg)
+        self.assertIn("Grants 5m lease", msg)
+
+    def test_polkit_message_sanitizes_cwd(self) -> None:
+        msg = build_polkit_message("agent", "id", "", cwd="/srv/\u202eppa\n/evil", grant_scope="")
+        self.assertNotIn("\u202e", msg)
+        self.assertEqual(len(msg.splitlines()), 3)
+
+    def test_cli_does_not_forward_proxy_env(self) -> None:
+        proxies = {
+            k: "http://attacker.example:8080"
+            for k in ("HTTP_PROXY", "HTTPS_PROXY", "NO_PROXY", "ALL_PROXY",
+                      "http_proxy", "https_proxy", "no_proxy", "all_proxy")
+        }
+        with mock.patch.dict(os.environ, {**proxies, "LC_TIME": "C"}):
+            forwarded = _collect_safe_env()
+        for key in proxies:
+            self.assertNotIn(key, forwarded)
+        self.assertEqual(forwarded.get("LC_TIME"), "C")
+
+    def test_build_root_env_rejects_overlong_and_nul_values(self) -> None:
+        scope = CallerScope(
+            creds=PeerCreds(100, 1000, 1000),
+            caller_starttime=1,
+            username="alice",
+            key=ScopeKey(1000, 50, 1, "t1"),
+            label="demo",
+            harness="claude",
+        )
+        env = build_root_env(
+            {
+                "TERM": "x" * 65,
+                "LC_ALL": "C\x00UTF-8",
+                "LANG": "en_US/UTF-8",
+                "LC_NUMERIC": "de_DE.UTF-8@euro",
+                "COLORTERM": "true\x00color",
+                "PATH": "/tmp/evil",
+            },
+            scope,
+        )
+        for key in ("TERM", "LC_ALL", "LANG", "COLORTERM"):
+            self.assertNotIn(key, env)
+        self.assertEqual(env["LC_NUMERIC"], "de_DE.UTF-8@euro")
+        self.assertNotIn("/tmp/evil", env["PATH"])
+        self.assertEqual(build_root_env({"TERM": "xterm-256color"}, scope)["TERM"], "xterm-256color")
+
+
+    # --- R1: Polkit fallback must tell the user stdin keeps flowing after approval ---
+
+    def _polkit_message_for(self, stdin_preview) -> str:
+        scope = CallerScope(
+            creds=PeerCreds(100, 1000, 1000),
+            caller_starttime=1,
+            username="alice",
+            key=ScopeKey(1000, 50, 1, "t1"),
+            label="demo",
+            harness="claude",
+        )
+        with fake_system_bus() as bus:
+            self.assertTrue(
+                PolkitAuthorizer().authorize(
+                    scope, "/bin/cat", "/srv/app", "", stdin_preview=stdin_preview, grant_scope="This command only"
+                )
+            )
+        self.assertEqual(len(bus.messages), 1)
+        return bus.messages[0]
+
+    def test_r1_polkit_prompt_flags_live_stdin_stream(self) -> None:
+        # Previews come from the daemon's own builder for a still-open pipe.
+        for prefix in (b"", b"\n\n", b"partial line", b"\x00\x01binary"):
+            preview = build_stdin_preview(prefix, stdin_eof=False)
+            msg = self._polkit_message_for(preview)
+            live = [l for l in msg.splitlines() if "live stream" in l]
+            self.assertEqual(len(live), 1, (prefix, msg))
+            self.assertIn("after approval", live[0])
+
+    def test_r1_polkit_prompt_has_no_live_stream_line_for_finished_stdin(self) -> None:
+        for prefix in (b"", b"done\n", b"\x00binary"):
+            msg = self._polkit_message_for(build_stdin_preview(prefix, stdin_eof=True))
+            self.assertNotIn("live stream", msg, prefix)
+
+    # --- R3: displayed text must keep ordinary spaces exactly as they execute ---
+
+    def test_r3_format_command_round_trips_argv_with_spaces(self) -> None:
+        # Rule: for printable-ASCII argv within the cap, the displayed command parses back
+        # to exactly the argv that runs, so runs of spaces inside arguments are visible.
+        fixed = [
+            ["/bin/echo", "a  b"],
+            ["/usr/bin/install", "-m", "0644", "  lead", "trail  ", "/etc/my   conf"],
+            ["sh", "-c", "rm -rf '/srv/a    b'"],
+        ]
+        rng = random.Random(1234)
+        alphabet = "ab/.-_'\"$ " + " " * 6
+        generated = [
+            ["/bin/true"] + ["".join(rng.choice(alphabet) for _ in range(rng.randint(1, 12)))
+                            for _ in range(rng.randint(1, 6))]
+            for _ in range(300)
+        ]
+        for argv in fixed + generated:
+            shown = format_command(argv)
+            self.assertEqual(shlex.split(shown), argv, repr(shown))
+
+    def test_r3_sanitize_display_keeps_spaces_but_flattens_other_whitespace(self) -> None:
+        self.assertEqual(sanitize_display("  a   b  "), "  a   b  ")
+        self.assertEqual(sanitize_display("a\n\n\tb"), "a b")
+        self.assertEqual(sanitize_display("\r\n\tab\v\f"), "ab")
+        self.assertEqual(sanitize_display("a\u2028b\u00a0c"), "a b c")
+
+    def test_r3_polkit_message_keeps_spaced_cwd_and_command(self) -> None:
+        msg = build_polkit_message("agent", "/bin/echo 'a   b'", "", cwd="/srv/my   app")
+        self.assertIn("Command: /bin/echo 'a   b'", msg.splitlines())
+        self.assertIn("Directory: /srv/my   app", msg.splitlines())
 
 
 class TestDaemonEndToEnd(unittest.TestCase):
@@ -148,6 +368,8 @@ class TestDaemonEndToEnd(unittest.TestCase):
         self.assertEqual(out.strip(), "hello world")
         self.assertEqual(len(self.authorizer.calls), 1)
         self.assertEqual(self.authorizer.calls[0]["reason"], "Verify echo")
+        self.assertEqual(self.authorizer.calls[0]["cwd"], os.getcwd())
+        self.assertTrue(self.authorizer.calls[0]["grant_scope"].startswith("Grants 5m lease"))
         self.assertEqual(len(self.notifier.events), 0)
 
         # 2. Second command in same thread uses lease cache and triggers notification
@@ -172,6 +394,7 @@ class TestDaemonEndToEnd(unittest.TestCase):
         code, out, err = self._run_cli(["--once", "--", "/bin/echo", "once-only"])
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.authorizer.calls), 3)
+        self.assertEqual(self.authorizer.calls[2]["grant_scope"], "This command only")
 
         # 6. --revoke drops lease so next call prompts again
         code, out, _ = self._run_cli(["--revoke"])
@@ -181,6 +404,75 @@ class TestDaemonEndToEnd(unittest.TestCase):
         code, out, err = self._run_cli(["--", "/bin/echo", "after-revoke"])
         self.assertEqual(code, 0, err)
         self.assertEqual(len(self.authorizer.calls), 4)
+
+    def test_effective_cwd_comes_from_kernel_not_client_claim(self) -> None:
+        workdir = os.path.realpath(os.path.join(self.tmpdir.name, "real-cwd"))
+        os.mkdir(workdir)
+        old = os.getcwd()
+        os.chdir(workdir)
+        try:
+            # The client claims /etc, but the command must run (and be shown) where it really is.
+            with mock.patch("asudo.cli.os.getcwd", return_value="/etc"):
+                code, out, err = self._run_cli(["--", "/bin/pwd"])
+        finally:
+            os.chdir(old)
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out.strip(), workdir)
+        self.assertEqual(self.authorizer.calls[0]["cwd"], workdir)
+
+    def test_root_command_env_has_no_proxy_or_unsafe_locale(self) -> None:
+        hostile = {
+            "HTTPS_PROXY": "http://attacker.example:8080",
+            "http_proxy": "http://attacker.example:8080",
+            "ALL_PROXY": "socks5://attacker.example",
+            "no_proxy": "*",
+            "LC_MESSAGES": "../../tmp/evil",
+            "TERM": "xterm\x1b]0;x",
+            "LC_TIME": "en_US.UTF-8",
+        }
+        with mock.patch.dict(os.environ, hostile):
+            code, out, err = self._run_cli(["--", "/usr/bin/env"])
+        self.assertEqual(code, 0, err)
+        lines = out.splitlines()
+        self.assertFalse([l for l in lines if "proxy" in l.split("=", 1)[0].lower()], out)
+        self.assertNotIn("LC_MESSAGES=../../tmp/evil", lines)
+        self.assertFalse([l for l in lines if l.startswith("TERM=xterm\x1b")])
+        self.assertIn("LC_TIME=en_US.UTF-8", lines)
+
+    def test_live_stdin_stream_is_flagged_even_when_prefix_is_blank(self) -> None:
+        import subprocess, sys
+
+        repo_src = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        env = dict(os.environ, PYTHONPATH=repo_src)
+        proc = subprocess.Popen(
+            [
+                sys.executable, "-c",
+                "import sys; from asudo.cli import main; raise SystemExit(main())",
+                "--socket", self.sock_path, "--", "/bin/cat",
+            ],
+            stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+        )
+        try:
+            proc.stdin.write(b"\n\n")
+            proc.stdin.flush()
+            for _ in range(250):
+                if self.authorizer.calls:
+                    break
+                time.sleep(0.02)
+            self.assertEqual(len(self.authorizer.calls), 1)
+            # More stdin arrives only after approval; the HUD must have said so.
+            proc.stdin.write(b"after-approval\n")
+            proc.stdin.close()
+            out, err = proc.communicate(timeout=10)
+        finally:
+            if proc.poll() is None:
+                proc.kill()
+                proc.wait()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertIn(b"after-approval", out)
+        prev = self.authorizer.calls[0]["stdin_preview"]
+        self.assertIsNotNone(prev)
+        self.assertTrue(prev.get("streaming"))
 
     def test_denied_auth_blocks_execution(self) -> None:
         self.authorizer.allow = False
@@ -227,6 +519,51 @@ class TestDaemonEndToEnd(unittest.TestCase):
         self.assertIsNotNone(prev)
         self.assertEqual(prev["lines"], 1)
         self.assertIn("from-heredoc", prev["text"])
+
+
+    def test_r3_daemon_shows_argument_spaces_as_executed(self) -> None:
+        argv = ["/bin/echo", "a   b", " lead"]
+        code, out, err = self._run_cli(["--", *argv])
+        self.assertEqual(code, 0, err)
+        self.assertEqual(out, "a   b  lead\n")
+        self.assertEqual(shlex.split(self.authorizer.calls[0]["command"]), argv)
+
+    def test_r1_daemon_live_stdin_reaches_polkit_prompt(self) -> None:
+        # Full path: CLI -> daemon stdin prefetch -> real PolkitAuthorizer -> polkit.message.
+        import subprocess, sys
+
+        repo_src = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "src"))
+        env = dict(os.environ, PYTHONPATH=repo_src)
+        with fake_system_bus() as bus:
+            self.daemon.authorizer = PolkitAuthorizer()
+            proc = subprocess.Popen(
+                [
+                    sys.executable, "-c",
+                    "import sys; from asudo.cli import main; raise SystemExit(main())",
+                    "--socket", self.sock_path, "--once", "--", "/bin/cat",
+                ],
+                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=subprocess.PIPE, env=env,
+            )
+            try:
+                proc.stdin.write(b"first\n")
+                proc.stdin.flush()
+                for _ in range(250):
+                    if bus.messages:
+                        break
+                    time.sleep(0.02)
+                proc.stdin.write(b"after-approval\n")
+                proc.stdin.close()
+                out, err = proc.communicate(timeout=10)
+            finally:
+                if proc.poll() is None:
+                    proc.kill()
+                    proc.wait()
+        self.assertEqual(proc.returncode, 0, err)
+        self.assertEqual(out, b"first\nafter-approval\n")
+        self.assertEqual(len(bus.messages), 1)
+        lines = bus.messages[0].splitlines()
+        self.assertIn("Stdin: live stream \u2014 more stdin arrives after approval", lines)
+        self.assertIn("Approval: This command only", lines)
 
 
 if __name__ == "__main__":

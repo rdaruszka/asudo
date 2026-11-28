@@ -16,7 +16,7 @@ from typing import Callable
 from . import DEFAULT_AUTH_TIMEOUT
 from .pam_auth import is_admin_user, verify_pam_password
 from .polkit_auth import Authorizer, PolkitAuthorizer
-from .protocol import sanitize_display
+from .protocol import MAX_COMMAND_DISPLAY, MAX_CWD_DISPLAY, sanitize_display
 from .scope import CallerScope, read_proc_info, walk_ancestry
 
 LOG = logging.getLogger("asudo.prompt_auth")
@@ -178,6 +178,7 @@ class NativePromptAuthorizer:
         reason: str,
         cancellation_id: str | None = None,
         stdin_preview: dict[str, object] | None = None,
+        grant_scope: str = "",
     ) -> bool:
         if not self._admin_check(scope.username, scope.creds.uid):
             LOG.warning("User %s (uid=%d) is not in an admin group", scope.username, scope.creds.uid)
@@ -187,7 +188,13 @@ class NativePromptAuthorizer:
         if not wayland_env or not os.path.isfile(self.prompt_bin) or not os.access(self.prompt_bin, os.X_OK):
             LOG.info("Wayland prompt unavailable; falling back to Polkit")
             return self.fallback.authorize(
-                scope, command_display, cwd, reason, cancellation_id, stdin_preview=stdin_preview
+                scope,
+                command_display,
+                cwd,
+                reason,
+                cancellation_id,
+                stdin_preview=stdin_preview,
+                grant_scope=grant_scope,
             )
 
         cancel_evt = threading.Event()
@@ -225,8 +232,10 @@ class NativePromptAuthorizer:
         init_payload: dict[str, object] = {
             "type": "init",
             "thread": sanitize_display(scope.label, max_len=100),
-            "command": sanitize_display(command_display, max_len=300),
+            "command": sanitize_display(command_display, max_len=MAX_COMMAND_DISPLAY),
+            "cwd": sanitize_display(cwd, max_len=MAX_CWD_DISPLAY),
             "reason": sanitize_display(reason, max_len=160),
+            "grant": sanitize_display(grant_scope, max_len=100),
             "fprint": fprint_enabled,
         }
         if stdin_preview:

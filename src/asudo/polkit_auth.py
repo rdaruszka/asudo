@@ -6,7 +6,7 @@ import uuid
 from typing import Protocol
 
 from . import DEFAULT_AUTH_TIMEOUT, POLKIT_ACTION_ID
-from .protocol import sanitize_display
+from .protocol import MAX_COMMAND_DISPLAY, MAX_CWD_DISPLAY, sanitize_display
 from .scope import CallerScope
 
 
@@ -19,20 +19,36 @@ class Authorizer(Protocol):
         reason: str,
         cancellation_id: str | None = None,
         stdin_preview: dict[str, object] | None = None,
+        grant_scope: str = "",
     ) -> bool: ...
 
     def cancel(self, cancellation_id: str) -> None: ...
 
 
-def build_polkit_message(agent_label: str, command_display: str, reason: str) -> str:
+def build_polkit_message(
+    agent_label: str,
+    command_display: str,
+    reason: str,
+    cwd: str = "",
+    grant_scope: str = "",
+    stdin_preview: dict[str, object] | None = None,
+) -> str:
     """Format a compact, scannable Polkit prompt message."""
     lines = [
         sanitize_display(agent_label, max_len=100),
-        f"Command: {sanitize_display(command_display, max_len=240)}",
+        f"Command: {sanitize_display(command_display, max_len=MAX_COMMAND_DISPLAY)}",
     ]
+    clean_cwd = sanitize_display(cwd, max_len=MAX_CWD_DISPLAY)
+    if clean_cwd:
+        lines.append(f"Directory: {clean_cwd}")
     clean_reason = sanitize_display(reason, max_len=160)
     if clean_reason:
         lines.append(f"Reason: {clean_reason}")
+    if stdin_preview and stdin_preview.get("streaming"):
+        lines.append("Stdin: live stream — more stdin arrives after approval")
+    clean_grant = sanitize_display(grant_scope, max_len=100)
+    if clean_grant:
+        lines.append(f"Approval: {clean_grant}")
     return "\n".join(lines)
 
 
@@ -63,6 +79,7 @@ class PolkitAuthorizer:
         reason: str,
         cancellation_id: str | None = None,
         stdin_preview: dict[str, object] | None = None,
+        grant_scope: str = "",
     ) -> bool:
         import dbus  # Imported lazily so unit tests work without system D-Bus
 
@@ -83,7 +100,9 @@ class PolkitAuthorizer:
                 ),
             )
 
-            message = build_polkit_message(scope.label, command_display, reason)
+            message = build_polkit_message(
+                scope.label, command_display, reason, cwd=cwd, grant_scope=grant_scope, stdin_preview=stdin_preview
+            )
             # Use polkit.message so polkitd passes the full multi-line prompt verbatim
             # without XML multi-line truncation or extra detail-key noise in the agent UI.
             details = dbus.Dictionary(
