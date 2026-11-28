@@ -16,7 +16,12 @@ GOOD = {"LockedHint": False, "State": "active", "Remote": False}
 
 
 class _DBusException(Exception):
-    pass
+    def __init__(self, name: str = "org.freedesktop.DBus.Error.Failed") -> None:
+        super().__init__(name)
+        self._name = name
+
+    def get_dbus_name(self) -> str:
+        return self._name
 
 
 class _Obj:
@@ -25,16 +30,22 @@ class _Obj:
 
     # org.freedesktop.login1.Manager
     def GetSessionByPID(self, pid):
+        if self.bus.fail == "GetSessionByPID":
+            raise _DBusException("org.freedesktop.DBus.Error.NoReply")
         if self.bus.pid_session is None:
-            raise _DBusException("NoSessionForPID")
+            raise _DBusException("org.freedesktop.login1.NoSessionForPID")
         return self.bus.pid_session
 
     def GetUser(self, uid):
+        if self.bus.fail == "GetUser":
+            raise _DBusException("org.freedesktop.DBus.Error.AccessDenied")
         return USER
 
     # org.freedesktop.DBus.Properties
     def Get(self, iface, prop):
         assert (self.path, iface, prop) == (USER, "org.freedesktop.login1.User", "Display")
+        if self.bus.fail == "Get":
+            raise _DBusException("org.freedesktop.DBus.Error.Timeout")
         # logind reports ("", "/") when the user has no graphical session.
         if self.bus.display_session is None:
             return ("", "/")
@@ -51,6 +62,7 @@ class _Bus:
         self.display_session = display_session
         self.sessions = sessions
         self.closed = False
+        self.fail: str | None = None
 
     def get_object(self, name, path):
         assert name == "org.freedesktop.login1"
@@ -122,6 +134,15 @@ class TestCheckLocalSession(unittest.TestCase):
 
     def test_no_session_at_all_refuses(self) -> None:
         self.assertFalse(self._check(self._bus(pid=None, display=None)))
+
+    def test_unexpected_dbus_errors_fail_closed(self) -> None:
+        # Only NoSessionForPID is an expected answer; other errors must not leave partial info.
+        for method in ("GetSessionByPID", "GetUser", "Get"):
+            with self.subTest(method=method):
+                bus = self._bus()
+                bus.fail = method
+                self.assertFalse(self._check(bus))
+                self.assertTrue(bus.closed)
 
     def test_logind_unreachable_refuses(self) -> None:
         self.assertFalse(self._check(None))

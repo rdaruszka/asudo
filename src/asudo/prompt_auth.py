@@ -14,7 +14,7 @@ import time
 from typing import Callable
 
 from . import DEFAULT_AUTH_TIMEOUT
-from .pam_auth import is_admin_user, verify_pam_password
+from .pam_auth import configured_pam_service, is_admin_user, verify_pam_password
 from .polkit_auth import Authorizer, PolkitAuthorizer
 from .protocol import sanitize_display
 from .scope import CallerScope, read_proc_info, walk_ancestry
@@ -28,6 +28,8 @@ MAX_PROMPT_LINE = 4096
 MAX_PASSWORD_ATTEMPTS = 5
 PROMPT_COOLDOWN = 0.4
 SHOWN_TIMEOUT = 5.0
+# How often logind is re-queried while the HUD is up.
+SESSION_RECHECK_INTERVAL = 1.0
 # The HUD may hold the keyboard for a few seconds after a remote close while the user is typing.
 PROMPT_EXIT_GRACE = 4.0
 
@@ -135,16 +137,15 @@ def check_local_session(uid: int, pid: int) -> bool:
         paths: list[str] = []
         try:
             paths.append(str(manager.GetSessionByPID(dbus.UInt32(pid))))
-        except dbus.DBusException:
-            pass
-        try:
-            user_path = manager.GetUser(dbus.UInt32(uid))
-            user_props = dbus.Interface(bus.get_object(LOGIN1, user_path), "org.freedesktop.DBus.Properties")
-            _, display_path = user_props.Get(f"{LOGIN1}.User", "Display")
-            if str(display_path) != "/":
-                paths.append(str(display_path))
-        except dbus.DBusException:
-            pass
+        except dbus.DBusException as exc:
+            # Agents usually run outside any logind session; anything else is a real failure.
+            if exc.get_dbus_name() != f"{LOGIN1}.NoSessionForPID":
+                raise
+        user_path = manager.GetUser(dbus.UInt32(uid))
+        user_props = dbus.Interface(bus.get_object(LOGIN1, user_path), "org.freedesktop.DBus.Properties")
+        _, display_path = user_props.Get(f"{LOGIN1}.User", "Display")
+        if str(display_path) != "/":
+            paths.append(str(display_path))
         if not paths:
             LOG.info("No logind session for uid=%d pid=%d", uid, pid)
             return False
@@ -214,7 +215,8 @@ def _kill_proc(proc: subprocess.Popen[bytes] | None) -> None:
 class NativePromptAuthorizer:
     """Runs the native Qt6 top-center HUD alongside fprintd + PAM password auth.
 
-    Falls back to PolkitAuthorizer if no Wayland session or prompt binary is available.
+    Falls back to PolkitAuthorizer if no Wayland session, prompt binary or PAM service is
+    available, or if the HUD fails to show. Denies outright if the session is not eligible.
     """
 
     def __init__(
@@ -229,6 +231,7 @@ class NativePromptAuthorizer:
         env_finder: Callable[[int, int], dict[str, str] | None] = find_wayland_env,
         fprint_checker: Callable[[str], bool] = has_enrolled_fingerprint,
         session_checker: Callable[[int, int], bool] = check_local_session,
+        pam_service_checker: Callable[[], bool] | None = None,
     ) -> None:
         self.prompt_bin = prompt_bin or os.environ.get("ASUDO_PROMPT_BIN", DEFAULT_PROMPT_BIN)
         self.fprint_helper_bin = (
@@ -244,6 +247,13 @@ class NativePromptAuthorizer:
         self._find_env = env_finder
         self._has_fprint = fprint_checker
         self._session_ok = session_checker
+        if pam_service_checker is None:
+            # A custom verifier does not use the PAM service.
+            if password_verifier is verify_pam_password:
+                pam_service_checker = lambda: configured_pam_service() is not None  # noqa: E731
+            else:
+                pam_service_checker = lambda: True  # noqa: E731
+        self._pam_service_ok = pam_service_checker
 
         self._cancel_lock = threading.Lock()
         self._active_cancels: dict[str, threading.Event] = {}
@@ -291,12 +301,15 @@ class NativePromptAuthorizer:
                 if cooldown > 0 and cancel_evt.wait(cooldown):
                     return False
 
+                if not self._session_ok(uid, scope.creds.pid):
+                    LOG.info("Session locked, inactive or remote; denying")
+                    return False
                 outcome: bool | None = None
                 wayland_env = self._find_env(uid, scope.creds.pid)
                 if not wayland_env or not os.path.isfile(self.prompt_bin) or not os.access(self.prompt_bin, os.X_OK):
                     LOG.info("Wayland prompt unavailable; falling back to Polkit")
-                elif not self._session_ok(uid, scope.creds.pid):
-                    LOG.info("Session locked, inactive or remote; falling back to Polkit")
+                elif not self._pam_service_ok():
+                    LOG.info("No PAM service for password verification; falling back to Polkit")
                 else:
                     try:
                         outcome = self._run_hud(
@@ -310,6 +323,9 @@ class NativePromptAuthorizer:
                 if outcome is not None:
                     return outcome
                 if cancel_evt.is_set():
+                    return False
+                if not self._session_ok(uid, scope.creds.pid):
+                    LOG.info("Session locked, inactive or remote before Polkit fallback; denying")
                     return False
                 try:
                     return self.fallback.authorize(
@@ -342,8 +358,8 @@ class NativePromptAuthorizer:
         fprint_enabled = (use_dbus_helper or bool(self.fprintd_verify_bin)) and self._has_fprint(scope.username)
         # The fingerprint check above can take seconds; the session may have locked meanwhile.
         if not self._session_ok(scope.creds.uid, scope.creds.pid):
-            LOG.info("Session no longer eligible before showing the prompt")
-            return None
+            LOG.info("Session no longer eligible before showing the prompt; denying")
+            return False
         done_evt = threading.Event()
         result = {"authorized": False}
         fprint_proc_box: dict[str, subprocess.Popen[bytes] | None] = {"proc": None}
@@ -378,7 +394,7 @@ class NativePromptAuthorizer:
         # Terminal decisions are made under decision_lock. Once the authorization is
         # closed (timeout, cancel, denial, prompt exit), late PAM/fingerprint results are dropped.
         decision_lock = threading.Lock()
-        decision = {"closed": False}
+        decision = {"closed": False, "session_lost": False}
 
         def _is_closed() -> bool:
             # Caller holds decision_lock. Results arriving after the deadline are dropped.
@@ -392,15 +408,36 @@ class NativePromptAuthorizer:
                 decision["closed"] = True
                 done_evt.set()
 
-        def _grant() -> bool:
+        def _grant(on_granted: Callable[[], None] | None = None) -> bool:
+            with decision_lock:
+                if _is_closed():
+                    return False
+            # The screen may have locked since the prompt was shown or the sensor armed.
+            if not _session_still_ok():
+                LOG.info("Session no longer eligible at grant; denying")
+                return False
             with decision_lock:
                 if _is_closed():
                     return False
                 result["authorized"] = True
                 decision["closed"] = True
+                if on_granted is not None:
+                    # Lock order: decision_lock -> fprint_lock (never the reverse).
+                    on_granted()
                 _send({"type": "status", "state": "matched"})
             done_evt.set()
             return True
+
+        def _session_still_ok() -> bool:
+            """Re-query logind; if the session is no longer eligible, close the authorization."""
+            if self._session_ok(scope.creds.uid, scope.creds.pid):
+                return True
+            with decision_lock:
+                if not result["authorized"]:
+                    decision["session_lost"] = True
+                decision["closed"] = True
+                done_evt.set()
+            return False
 
         def _send_if_open(obj: dict[str, object]) -> None:
             with decision_lock:
@@ -479,12 +516,15 @@ class NativePromptAuthorizer:
                             hint = "Use password"
                         _send({"type": "status", "state": "unavailable", "hint": hint})
                     elif etype == "matched":
-                        # Detach fp from _stop_fprint so VerifyStop/Release can finish cleanly
-                        # in the background while the HUD closes and the command runs immediately.
-                        with fprint_lock:
-                            if fprint_proc_box["proc"] is fp:
-                                fprint_proc_box["proc"] = None
-                        if _grant():
+                        # Once approval commits, detach fp from _stop_fprint so VerifyStop/Release
+                        # can finish in the background while the HUD closes and the command runs.
+                        # Until then fp stays tracked so cleanup can still kill it.
+                        def _detach_fp() -> None:
+                            with fprint_lock:
+                                if fprint_proc_box["proc"] is fp:
+                                    fprint_proc_box["proc"] = None
+
+                        if _grant(on_granted=_detach_fp):
                             matched = True
                         else:
                             _kill_proc(fp)
@@ -622,33 +662,46 @@ class NativePromptAuthorizer:
             # Only arm the sensor once the prompt confirms the HUD is mapped on screen.
             if not fprint_enabled:
                 return
-            if not self._session_ok(scope.creds.uid, scope.creds.pid):
+            if not _session_still_ok():
                 LOG.info("Session no longer eligible; fingerprint not armed, closing prompt")
                 with fprint_lock:
                     fprint_state["blocked"] = True
-                _close_decision()
                 return
             with fprint_lock:
                 if fprint_state["started"] or fprint_state["blocked"]:
                     return
                 if done_evt.is_set() or cancel_evt.is_set():
                     return
-                fprint_state["started"] = True
-                worker_fn = _fprint_dbus_worker if use_dbus_helper else _fprint_cli_worker
-                thread = threading.Thread(target=worker_fn, daemon=True)
-                thread.start()
-                fp_thread_box["thread"] = thread
+                # A "shown" arriving after the readiness deadline must never arm the sensor.
+                late = time.monotonic() >= shown_deadline
+                if late:
+                    fprint_state["blocked"] = True
+                else:
+                    fprint_state["started"] = True
+                    worker_fn = _fprint_dbus_worker if use_dbus_helper else _fprint_cli_worker
+                    thread = threading.Thread(target=worker_fn, daemon=True)
+                    thread.start()
+                    fp_thread_box["thread"] = thread
+            if late:
+                LOG.info("Prompt confirmed it was shown after the deadline; fingerprint not armed")
+                _send_if_open({"type": "status", "state": "unavailable", "hint": "Use password"})
 
         reader_thread = threading.Thread(target=_prompt_reader, daemon=True)
         reader_thread.start()
 
         failed_to_show = False
+        next_session_check = start + SESSION_RECHECK_INTERVAL
         try:
             while not done_evt.is_set() and not cancel_evt.is_set():
                 now = time.monotonic()
                 remaining = deadline - now
                 if remaining <= 0:
                     break
+                if now >= next_session_check:
+                    if not _session_still_ok():
+                        LOG.info("Session became locked, inactive or remote; closing prompt")
+                        break
+                    next_session_check = time.monotonic() + SESSION_RECHECK_INTERVAL
                 if fprint_enabled and not shown_evt.is_set() and now >= shown_deadline:
                     with fprint_lock:
                         newly_blocked = not fprint_state["started"] and not fprint_state["blocked"]
@@ -686,7 +739,13 @@ class NativePromptAuthorizer:
                     except OSError:
                         pass
 
+        if decision["session_lost"]:
+            return False
         if failed_to_show:
+            # The prompt may have exited because the session locked before the periodic check ran.
+            if not self._session_ok(scope.creds.uid, scope.creds.pid):
+                LOG.info("Session no longer eligible after the prompt failed to show; denying")
+                return False
             return None
         return result["authorized"] and not cancel_evt.is_set()
 

@@ -88,6 +88,11 @@ def default_pam_service(config_dir: str = PAM_CONFIG_DIR) -> str | None:
     return None
 
 
+def configured_pam_service() -> str | None:
+    """PAM service verify_pam_password() uses by default: $ASUDO_PAM_SERVICE or "asudo"."""
+    return os.environ.get("ASUDO_PAM_SERVICE") or default_pam_service()
+
+
 class _PamLib:
     """libpam/libc handles and prototypes, loaded once."""
 
@@ -180,7 +185,7 @@ def verify_pam_password(username: str, password: str, service: str | None = None
     if not password or "\x00" in password or "\x00" in username:
         return False
     pw_bytes = password.encode("utf-8")
-    svc = service or os.environ.get("ASUDO_PAM_SERVICE") or default_pam_service()
+    svc = service or configured_pam_service()
     if not svc:
         LOG.warning(
             "PAM service %r is not installed in %s and ASUDO_PAM_SERVICE is unset; "
