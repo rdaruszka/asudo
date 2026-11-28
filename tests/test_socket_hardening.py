@@ -953,8 +953,9 @@ exit 0
         build_call = next(c for c in calls if c.startswith("make "))
         build_dir = build_call.split("BUILD=", 1)[1].split()[0]
         self.assertNotIn(os.path.join(REPO, "build"), build_dir)
-        for binary in ("asudo-prompt", "asudo-fprint"):
-            self.assertIn(f"install -m 0755 {build_dir}/{binary} /usr/local/libexec/{binary}", calls)
+        # asudo-prompt is execute-only for group/other: nobody but root needs to read it.
+        for binary, mode in (("asudo-prompt", "0711"), ("asudo-fprint", "0755")):
+            self.assertIn(f"install -m {mode} {build_dir}/{binary} /usr/local/libexec/{binary}", calls)
 
 
 if __name__ == "__main__":

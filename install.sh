@@ -25,7 +25,7 @@ echo "Installing executables..."
 install -d -m 0755 /usr/local/bin /usr/local/libexec
 install -m 0755 "${ROOT_DIR}/bin/asudo" /usr/local/bin/asudo
 install -m 0755 "${ROOT_DIR}/bin/asudo-daemon" /usr/local/libexec/asudo-daemon
-install -m 0755 "${BUILD_DIR}/asudo-prompt" /usr/local/libexec/asudo-prompt
+install -m 0711 "${BUILD_DIR}/asudo-prompt" /usr/local/libexec/asudo-prompt
 install -m 0755 "${BUILD_DIR}/asudo-fprint" /usr/local/libexec/asudo-fprint
 
 echo "Installing Polkit policy..."

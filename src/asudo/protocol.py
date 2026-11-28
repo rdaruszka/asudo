@@ -71,9 +71,38 @@ def sanitize_display(text: str, max_len: int = 240) -> str:
     return cleaned
 
 
+_ANSI_C_ESCAPES = {"\n": "\\n", "\r": "\\r", "\t": "\\t", "\\": "\\\\", "'": "\\'"}
+
+
+def _needs_ansi_c(ch: str) -> bool:
+    # Exactly the characters sanitize_display would flatten to a space.
+    return unicodedata.category(ch) in ("Cc", "Cf") or (ch.isspace() and ch != " ")
+
+
+def _quote_arg(arg: str) -> str:
+    """shlex-quote arg, or ANSI-C quote it ($'...') if it holds control/format characters.
+
+    Escaping keeps newlines, tabs and other invisible characters visible on the single
+    display line, so a multi-line argument cannot pass its later lines off as more text
+    of the first one.
+    """
+    if not any(_needs_ansi_c(ch) for ch in arg):
+        return shlex.quote(arg)
+    out = []
+    for ch in arg:
+        if ch in _ANSI_C_ESCAPES:
+            out.append(_ANSI_C_ESCAPES[ch])
+        elif _needs_ansi_c(ch):
+            code = ord(ch)
+            out.append(f"\\x{code:02x}" if code < 0x80 else f"\\u{code:04x}" if code <= 0xFFFF else f"\\U{code:08x}")
+        else:
+            out.append(ch)
+    return "$'" + "".join(out) + "'"
+
+
 def format_command(argv: list[str], max_len: int = MAX_COMMAND_DISPLAY) -> str:
     """Render argv as a shell-escaped single line for human review."""
-    joined = " ".join(shlex.quote(arg) for arg in argv)
+    joined = " ".join(_quote_arg(arg) for arg in argv)
     return sanitize_display(joined, max_len=max_len)
 
 

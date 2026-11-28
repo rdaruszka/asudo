@@ -13,6 +13,7 @@
 
 #include <LayerShellQt/Window>
 
+#include <QAbstractTextDocumentLayout>
 #include <QApplication>
 #include <QClipboard>
 #include <QColor>
@@ -30,7 +31,7 @@
 #include <QPainter>
 #include <QPainterPath>
 #include <QPalette>
-#include <QPlainTextEdit>
+#include <QRegularExpression>
 #include <QSocketNotifier>
 #include <QTextDocument>
 #include <QTextEdit>
@@ -49,9 +50,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
-#include <iostream>
 #include <memory>
-#include <string>
 #include <sys/prctl.h>
 #include <sys/resource.h>
 #include <unistd.h>
@@ -214,7 +213,9 @@ QString formatCommandHtml(const QString &cmd, const QColor &fg, const QColor &mu
 }
 
 // Read-only text box that wraps anywhere (long tokens, payloads and paths are never clipped),
-// grows with its content up to maxLines and then scrolls, so no part of the text can be hidden.
+// grows with its content up to maxLines visual (laid-out) lines and then scrolls, so no part
+// of the text can be hidden. Whenever the laid-out text is taller than the box, an always-visible
+// cue in a strip reserved below the text says there is more to scroll to.
 class WrapView : public QTextEdit {
 public:
     WrapView(const QFont &textFont, int maxLines, int margin, QWidget *parent = nullptr)
@@ -233,6 +234,18 @@ public:
         sp.setHeightForWidth(true);
         setSizePolicy(sp);
         m_maxContentHeight = maxLines * QFontMetrics(textFont).lineSpacing() + 2 * margin;
+
+        m_cue = new QLabel(QStringLiteral("\u25bc More below \u2014 scroll to see all"), this);
+        QFont cueFont = font();
+        cueFont.setPointSizeF(qMax(7.5, textFont.pointSizeF() - 1.5));
+        cueFont.setWeight(QFont::DemiBold);
+        m_cue->setFont(cueFont);
+        m_cue->setAlignment(Qt::AlignRight | Qt::AlignVCenter);
+        m_cue->setStyleSheet(QStringLiteral("QLabel { background: transparent; color: #f59e0b; padding-right: 4px; }"));
+        m_cue->hide();
+        m_cueHeight = QFontMetrics(cueFont).height() + 2;
+        connect(document()->documentLayout(), &QAbstractTextDocumentLayout::documentSizeChanged,
+                this, [this]() { updateOverflowCue(); });
     }
 
     bool hasHeightForWidth() const override { return true; }
@@ -245,7 +258,9 @@ public:
         doc->setDocumentMargin(document()->documentMargin());
         doc->setTextWidth(qMax(1, w - frame));
         const int contentH = static_cast<int>(std::ceil(doc->size().height()));
-        return qMin(contentH, m_maxContentHeight) + frame;
+        // Overflowing text keeps its full maxLines of view; the cue gets its own strip.
+        if (contentH > m_maxContentHeight) return m_maxContentHeight + m_cueHeight + frame;
+        return contentH + frame;
     }
 
     QSize sizeHint() const override {
@@ -257,9 +272,53 @@ public:
         return QSize(40, QFontMetrics(font()).lineSpacing() + 2 * frameWidth());
     }
 
+protected:
+    void resizeEvent(QResizeEvent *ev) override {
+        QTextEdit::resizeEvent(ev);
+        updateOverflowCue();
+    }
+
 private:
+    void updateOverflowCue() {
+        // Compare against the room the text has without the cue strip, so showing the cue
+        // (which only shrinks the viewport) can never flip the result back.
+        const int avail = height() - 2 * frameWidth();
+        const bool over = static_cast<int>(std::ceil(document()->size().height())) > avail;
+        if (over != m_overflowing) {
+            m_overflowing = over;
+            setViewportMargins(0, 0, 0, over ? m_cueHeight : 0);
+            m_cue->setVisible(over);
+        }
+        if (over) {
+            const QRect vp = viewport()->geometry();
+            m_cue->setGeometry(vp.left(), vp.bottom() + 1, vp.width(), m_cueHeight);
+            m_cue->raise();
+        }
+    }
+
     int m_maxContentHeight = 0;
+    int m_cueHeight = 0;
+    bool m_overflowing = false;
+    QLabel *m_cue = nullptr;
 };
+
+// The marker sanitize_display() appends when it cuts display text off at its cap.
+int truncatedChars(const QString &text) {
+    static const QRegularExpression re(QStringLiteral(" \u2026\\[\\+(\\d+) chars truncated\\]$"));
+    const QRegularExpressionMatch m = re.match(text);
+    return m.hasMatch() ? m.captured(1).toInt() : 0;
+}
+
+// A notice kept outside any scroll area, so it can never sit below the fold.
+QLabel *makeNoticeLabel(const QString &text, const QFont &baseFont, QWidget *parent) {
+    auto *lbl = new QLabel(text, parent);
+    lbl->setWordWrap(true);
+    QFont f = baseFont;
+    f.setWeight(QFont::DemiBold);
+    lbl->setFont(f);
+    lbl->setStyleSheet(QStringLiteral("color: #f59e0b;"));
+    return lbl;
+}
 
 QString scrollBarCss(const QColor &muted) {
     QColor handle = muted;
@@ -694,6 +753,8 @@ public:
         // Row 2: Visually distinct monospace Command block (+ optional scrollable stdin preview)
         QFont monoFont = QFontDatabase::systemFont(QFontDatabase::FixedFont);
         monoFont.setPointSizeF(qMax(9.5, headFont.pointSizeF()));
+        QFont noticeFont = font();
+        noticeFont.setPointSizeF(qMax(8.0, headFont.pointSizeF() - 1.0));
 
         const bool hasStdin = !stdinInfo.isEmpty();
         constexpr int kCommandMaxLines = 8;
@@ -775,57 +836,31 @@ public:
                 previewLayout->setContentsMargins(10, 6, 6, 6);
                 previewLayout->setSpacing(3);
 
-                auto *editor = new QPlainTextEdit(previewBox);
-                editor->setReadOnly(true);
-                editor->setFrameStyle(QFrame::NoFrame);
-                editor->setFocusPolicy(Qt::NoFocus);
-                editor->setHorizontalScrollBarPolicy(Qt::ScrollBarAlwaysOff);
-                editor->setVerticalScrollBarPolicy(Qt::ScrollBarAsNeeded);
-                editor->setLineWrapMode(QPlainTextEdit::WidgetWidth);
-                editor->document()->setDocumentMargin(0);
-
                 QFont previewFont = monoFont;
                 previewFont.setPointSizeF(qMax(8.5, monoFont.pointSizeF() - 1.0));
-                editor->setFont(previewFont);
+                // Sized by laid-out (wrapped) height, at most 5 visual lines; the rest scrolls
+                // behind WrapView's overflow cue.
+                auto *editor = new WrapView(previewFont, 5, 0, previewBox);
                 editor->setPlainText(stdinText);
 
                 QColor previewFg = fg;
                 previewFg.setAlphaF(0.82);
                 editor->setStyleSheet(QStringLiteral(
-                    "QPlainTextEdit { background: transparent; border: none; color: %1; }")
-                    .arg(previewFg.name(QColor::HexArgb)));
-
-                const int visibleLines = qBound(1, stdinLines, 5);
-                const int linePx = QFontMetrics(previewFont).lineSpacing();
-                editor->setFixedHeight(visibleLines * linePx + 4);
+                    "QTextEdit { background: transparent; border: none; color: %1; }")
+                    .arg(previewFg.name(QColor::HexArgb)) + scrollBarCss(muted));
                 previewLayout->addWidget(editor);
 
-                // "lines" counts only what the preview holds, so extra lines are scrollable.
-                // "truncated" means the 16,384-char preview cap cut stdin off: those chars are
-                // not shown anywhere. A live stream additionally gets its own warning below.
-                QStringList hints;
-                const int extra = qMax(0, stdinLines - 5);
-                if (extra > 0) {
-                    hints << QStringLiteral("+ %1 more %2 (scroll to inspect)")
-                                 .arg(extra)
-                                 .arg(extra == 1 ? QStringLiteral("line") : QStringLiteral("lines"));
-                }
-                if (stdinTruncated) {
-                    hints << QStringLiteral("Preview truncated at 16,384 chars \u2014 remaining stdin is not shown");
-                }
-                if (!hints.isEmpty()) {
-                    auto *moreLbl = new QLabel(hints.join(QStringLiteral("\n")), previewBox);
-                    moreLbl->setWordWrap(true);
-                    QFont moreFont = font();
-                    moreFont.setPointSizeF(qMax(8.0, headFont.pointSizeF() - 1.5));
-                    moreLbl->setFont(moreFont);
-                    QColor moreCol = muted;
-                    moreCol.setAlphaF(0.8);
-                    moreLbl->setStyleSheet(QStringLiteral("color: %1;").arg(moreCol.name(QColor::HexArgb)));
-                    previewLayout->addWidget(moreLbl);
-                }
-
                 cmdWrapLayout->addWidget(previewBox);
+            }
+
+            // "truncated" means the 16,384-char preview cap cut stdin off: those chars are
+            // not shown anywhere. A live stream additionally gets its own warning below.
+            if (stdinTruncated) {
+                auto *truncLbl = makeNoticeLabel(
+                    QStringLiteral("\u26a0 Stdin preview truncated at 16,384 chars \u2014 remaining stdin is not shown"),
+                    noticeFont, cmdWrap);
+                truncLbl->setContentsMargins(10, 5, 10, 6);
+                cmdWrapLayout->addWidget(truncLbl);
             }
 
             if (stdinStreaming) {
@@ -848,6 +883,11 @@ public:
             }
 
             layout->addWidget(cmdWrap);
+        }
+        if (const int cut = truncatedChars(command); cut > 0) {
+            layout->addWidget(makeNoticeLabel(
+                QStringLiteral("\u26a0 Command too long to display \u2014 its last %1 chars are not shown").arg(cut),
+                noticeFont, m_card));
         }
 
         // Row 2b: effective working directory (always shown) and what approval grants.
@@ -874,6 +914,11 @@ public:
                                        .arg(cwdFg.name(QColor::HexArgb)) + scrollBarCss(muted));
             cwdLayout->addWidget(cwdView, 1);
             layout->addWidget(cwdRow);
+            if (const int cut = truncatedChars(cwd); cut > 0) {
+                layout->addWidget(makeNoticeLabel(
+                    QStringLiteral("\u26a0 Directory too long to display \u2014 its last %1 chars are not shown").arg(cut),
+                    noticeFont, m_card));
+            }
         }
         if (!grant.trimmed().isEmpty()) {
             const bool grantsLease = grant.startsWith(QStringLiteral("Grants"));
@@ -966,7 +1011,7 @@ public:
 
         m_pwEdit->installEventFilter(this);
 
-        // After a remote close mid-typing: keep the keyboard grab until typing stops,
+        // After a close or match mid-typing: keep the keyboard grab until typing stops,
         // so the rest of the password is not delivered to the window underneath.
         m_holdIdleTimer.setSingleShot(true);
         connect(&m_holdIdleTimer, &QTimer::timeout, qApp, &QCoreApplication::quit);
@@ -992,8 +1037,13 @@ public:
 
     void handleDaemonStatus(const QString &state, const QString &hint) {
         if (m_holding) return;
-        if (state == QStringLiteral("close") && !m_pwEdit->text().isEmpty()) {
-            beginCancelHold();
+        // Closing while the user is still typing (remote cancel, or a fingerprint match
+        // mid-password): wipe and keep swallowing keys so the rest of the password does not
+        // reach the window underneath. A submitted password has already left the field.
+        const bool closing = state == QStringLiteral("close") || state == QStringLiteral("matched");
+        if (closing && !m_pwEdit->text().isEmpty()) {
+            beginKeyboardHold(state == QStringLiteral("matched") ? QStringLiteral("Approved")
+                                                                 : QStringLiteral("Request cancelled"));
             return;
         }
         if (state == QStringLiteral("matched") || state == QStringLiteral("close")) {
@@ -1117,7 +1167,7 @@ private:
     static constexpr int kHoldIdleMs = 1500;
     static constexpr int kHoldMaxMs = 3000;
 
-    void beginCancelHold() {
+    void beginKeyboardHold(const QString &notice) {
         m_done = true;
         m_holding = true;
         m_hintTimer.stop();
@@ -1126,7 +1176,7 @@ private:
         m_pwEdit->wipe();
         m_pwEdit->setEnabled(true);
         m_pwEdit->setReadOnly(true);
-        m_pwEdit->setPlaceholderText(QStringLiteral("Request cancelled"));
+        m_pwEdit->setPlaceholderText(notice);
         m_fpWidget->setState(FingerprintWidget::State::Unavailable);
         applyAuthBoxStyle(m_borderNormal);
         m_pwEdit->setFocus();
@@ -1181,11 +1231,23 @@ int main(int argc, char **argv) {
         return 1;
     }
 
-    std::string initLine;
-    if (!std::getline(std::cin, initLine)) {
-        return 1;
+    // All stdin goes through ::read() into stdinBuf: status lines that arrive together with
+    // the init line stay in stdinBuf instead of being stranded in a stdio buffer.
+    QByteArray stdinBuf;
+    qsizetype initEnd;
+    while ((initEnd = stdinBuf.indexOf('\n')) < 0) {
+        char buf[4096];
+        const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
+        if (n > 0) {
+            stdinBuf.append(buf, static_cast<qsizetype>(n));
+        } else if (n < 0 && errno == EINTR) {
+            continue;
+        } else {
+            return 1;
+        }
     }
-    const QJsonDocument doc = QJsonDocument::fromJson(QByteArray::fromStdString(initLine));
+    const QJsonDocument doc = QJsonDocument::fromJson(stdinBuf.left(initEnd));
+    stdinBuf.remove(0, initEnd + 1);
     if (!doc.isObject()) {
         return 1;
     }
@@ -1242,23 +1304,23 @@ int main(int argc, char **argv) {
     if (flags >= 0) {
         ::fcntl(STDIN_FILENO, F_SETFL, flags | O_NONBLOCK);
     }
-    QByteArray stdinBuf;
     auto *notifier = new QSocketNotifier(STDIN_FILENO, QSocketNotifier::Read, &hud);
-    QObject::connect(notifier, &QSocketNotifier::activated, &hud, [&hud, &stdinBuf, notifier]() {
-        char buf[1024];
-        for (;;) {
-            ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
+    bool stdinEof = false;
+    auto drainStdin = [&hud, &stdinBuf, &stdinEof, notifier]() {
+        while (!stdinEof) {
+            char buf[1024];
+            const ssize_t n = ::read(STDIN_FILENO, buf, sizeof(buf));
             if (n > 0) {
-                stdinBuf.append(buf, static_cast<int>(n));
+                stdinBuf.append(buf, static_cast<qsizetype>(n));
             } else if (n == 0) {
+                stdinEof = true;
                 notifier->setEnabled(false);
-                qApp->quit();
-                return;
-            } else {
+            } else if (errno != EINTR) {
                 break;
             }
         }
-        int nl;
+        // Every complete status line is handled, including ones that arrived just before EOF.
+        qsizetype nl;
         while ((nl = stdinBuf.indexOf('\n')) >= 0) {
             QByteArray line = stdinBuf.left(nl);
             stdinBuf.remove(0, nl + 1);
@@ -1272,7 +1334,13 @@ int main(int argc, char **argv) {
                 }
             }
         }
-    });
+        // The daemon is gone: close as a remote close would, which keeps holding the
+        // keyboard while the user is typing or a hold is already running.
+        if (stdinEof) hud.handleDaemonStatus(QStringLiteral("close"), QString());
+    };
+    QObject::connect(notifier, &QSocketNotifier::activated, &hud, drainStdin);
+    // Status lines read together with the init line; run once the event loop is up so quit() works.
+    QTimer::singleShot(0, &hud, drainStdin);
 
     hud.show();
     hud.focusPassword();

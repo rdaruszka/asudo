@@ -25,6 +25,34 @@ class Authorizer(Protocol):
     def cancel(self, cancellation_id: str) -> None: ...
 
 
+POLKIT_STDIN_EXCERPT_LINES = 8
+POLKIT_STDIN_LINE_CHARS = 120
+
+
+def _stdin_summary_lines(stdin_preview: dict[str, object]) -> list[str]:
+    """Describe the prefetched stdin: a text excerpt with line count, or a binary byte count."""
+    text = stdin_preview.get("text")
+    if isinstance(text, str) and text:
+        all_lines = text.split("\n")
+        count = len(all_lines)
+        out = [f"Stdin: {count} line{'s' if count != 1 else ''}"]
+        out.extend(
+            "  " + sanitize_display(line, max_len=POLKIT_STDIN_LINE_CHARS)
+            for line in all_lines[:POLKIT_STDIN_EXCERPT_LINES]
+        )
+        hidden = count - POLKIT_STDIN_EXCERPT_LINES
+        if hidden > 0:
+            out.append(f"  … +{hidden} more line{'s' if hidden != 1 else ''} not shown")
+        if stdin_preview.get("truncated"):
+            out.append("Stdin preview truncated at 16,384 chars — remaining stdin is not shown")
+        return out
+    if stdin_preview.get("binary"):
+        size = stdin_preview.get("bytes")
+        size_text = f"{size} bytes" if isinstance(size, int) else "unknown size"
+        return [f"Stdin: binary data, {size_text} — content not shown"]
+    return []
+
+
 def build_polkit_message(
     agent_label: str,
     command_display: str,
@@ -44,6 +72,8 @@ def build_polkit_message(
     clean_reason = sanitize_display(reason, max_len=160)
     if clean_reason:
         lines.append(f"Reason: {clean_reason}")
+    if stdin_preview:
+        lines.extend(_stdin_summary_lines(stdin_preview))
     if stdin_preview and stdin_preview.get("streaming"):
         lines.append("Stdin: live stream — more stdin arrives after approval")
     clean_grant = sanitize_display(grant_scope, max_len=100)

@@ -280,6 +280,15 @@ def _connect_socket_inode(sock: socket.socket, path_fd: int, uid: int) -> None:
         raise OSError(f"connect helper failed with status {res.returncode}")
 
 
+class IncompleteCallerAncestry(Exception):
+    """The caller's process ancestry could not be walked to PID 1.
+
+    Without it no compositor can be proven unrelated to the caller. A caller can arrange
+    this itself (e.g. by nesting deeper than the walk follows), so it must deny rather
+    than steer the request to the Polkit fallback.
+    """
+
+
 def _connect_verified_wayland(uid: int, caller_pid: int, runtime_dir: str) -> int | None:
     """Return a connected fd to the user's verified session compositor in runtime_dir, or None.
 
@@ -294,7 +303,7 @@ def _connect_verified_wayland(uid: int, caller_pid: int, runtime_dir: str) -> in
         return None
     caller_chain = _complete_ancestry(caller_pid)
     if caller_chain is None:
-        return None
+        raise IncompleteCallerAncestry(f"ancestry of pid {caller_pid} does not reach PID 1")
     try:
         dir_fd = os.open(runtime_dir, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW | os.O_CLOEXEC)
     except OSError:
@@ -372,27 +381,27 @@ def find_wayland_env(uid: int, caller_pid: int) -> dict[str, str] | None:
     Nothing is taken from the caller's environment. The connected socket is
     handed to the prompt through WAYLAND_SOCKET, so the prompt talks to exactly
     the compositor verified here; the caller holds the fd lifetime.
+
+    Raises IncompleteCallerAncestry if the caller's ancestry cannot be fully walked.
     """
     runtime_dir = f"/run/user/{uid}"
     fd = _connect_verified_wayland(uid, caller_pid, runtime_dir)
     if fd is None:
         return None
 
-    try:
-        home = pwd.getpwuid(uid).pw_dir
-    except KeyError:
-        home = ""
-
     return {
         "PATH": "/usr/local/bin:/usr/bin:/bin",
-        "HOME": home,
         "LANG": "C.UTF-8",
         "XDG_RUNTIME_DIR": runtime_dir,
         "WAYLAND_SOCKET": str(fd),
         "QT_QPA_PLATFORM": "wayland",
-        # No platform theme and no readable config dir: user-writable Qt config and
-        # stylesheets must not be able to restyle or hide the prompt.
+        # No platform theme and no readable config, data, cache or home dir: user-writable
+        # Qt config, stylesheets, fonts (~/.fonts, ~/.local/share/fonts) and Fontconfig
+        # caches must not be able to restyle, hide or spoof the prompt.
+        "HOME": "/nonexistent",
         "XDG_CONFIG_HOME": "/nonexistent",
+        "XDG_DATA_HOME": "/nonexistent",
+        "XDG_CACHE_HOME": "/nonexistent",
         # No session bus or accessibility bus for other same-user clients to reach the prompt through.
         "DBUS_SESSION_BUS_ADDRESS": "disabled:",
         "AT_SPI_BUS_ADDRESS": "disabled:",
@@ -516,7 +525,9 @@ class NativePromptAuthorizer:
     """Runs the native Qt6 top-center HUD alongside fprintd + PAM password auth.
 
     Falls back to PolkitAuthorizer if no Wayland session, prompt binary or PAM service is
-    available, or if the HUD fails to show. Denies outright if the session is not eligible.
+    available, or if the HUD exits with an error before it is shown. Denies outright if the
+    session is not eligible, the caller's ancestry is incomplete, or the HUD is killed by a
+    signal before it is shown.
     """
 
     def __init__(
@@ -606,7 +617,11 @@ class NativePromptAuthorizer:
                     LOG.info("Session locked, inactive or remote; denying")
                     return False
                 outcome: bool | None = None
-                wayland_env = self._find_env(uid, scope.creds.pid)
+                try:
+                    wayland_env = self._find_env(uid, scope.creds.pid)
+                except IncompleteCallerAncestry as exc:
+                    LOG.warning("Denying: %s", exc)
+                    return False
                 wayland_fd = (
                     int(wayland_env["WAYLAND_SOCKET"])
                     if wayland_env and "WAYLAND_SOCKET" in wayland_env
@@ -1025,6 +1040,7 @@ class NativePromptAuthorizer:
         reader_thread.start()
 
         failed_to_show = False
+        killed_before_shown = False
         next_session_check = start + SESSION_RECHECK_INTERVAL
         try:
             while not done_evt.is_set() and not cancel_evt.is_set():
@@ -1052,9 +1068,14 @@ class NativePromptAuthorizer:
                 reader_thread.join(timeout=0.5)
                 if reader_eof.is_set():
                     try:
-                        failed_to_show = prompt_proc.wait(timeout=1.0) != 0
+                        prompt_rc = prompt_proc.wait(timeout=1.0)
                     except subprocess.TimeoutExpired:
                         pass
+                    else:
+                        # Killed by a signal (anyone with the user's uid can do that) is not
+                        # a display failure: never let it steer the request to Polkit.
+                        killed_before_shown = prompt_rc < 0
+                        failed_to_show = prompt_rc > 0
             if not result["authorized"]:
                 _send({"type": "status", "state": "close"})
             try:
@@ -1075,6 +1096,9 @@ class NativePromptAuthorizer:
                         pass
 
         if decision["session_lost"]:
+            return False
+        if killed_before_shown:
+            LOG.info("Prompt was killed by a signal before it was shown; denying")
             return False
         if failed_to_show:
             # The prompt may have exited because the session locked before the periodic check ran.

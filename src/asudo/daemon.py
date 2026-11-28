@@ -117,20 +117,33 @@ def build_stdin_preview(data: bytes, stdin_eof: bool) -> dict[str, object] | Non
     return preview
 
 
-def resolve_effective_cwd(pid: int, requested: str, proc_root: str = "/proc") -> str:
-    """Return the caller's kernel-reported cwd, falling back to the resolved requested path.
+_DIR_OPEN_FLAGS = os.O_RDONLY | getattr(os, "O_DIRECTORY", 0) | getattr(os, "O_CLOEXEC", 0)
 
-    The kernel view (/proc/<pid>/cwd) cannot be forged by the client, so the directory
-    shown for approval is the one the command actually runs in.
 
-    Raises ValueError for a requested path containing NUL.
+def resolve_effective_cwd(pid: int, requested: str, proc_root: str = "/proc") -> tuple[int | None, str]:
+    """Pin the caller's working directory as an open fd; return (fd, its real path).
+
+    The caller's kernel-reported cwd (/proc/<pid>/cwd, which the client cannot forge) is
+    opened, falling back to the resolved requested path. The path returned is read back
+    from the pinned fd, and the command later runs in that same directory inode, so a
+    symlink or rename swapped in after approval cannot change where it runs.
+
+    Returns (None, resolved requested path) if no directory could be opened. The caller
+    must close the returned fd. Raises ValueError for a requested path containing NUL.
     """
     if "\x00" in requested:
         raise ValueError("Working directory contains a NUL byte")
-    try:
-        return os.readlink(f"{proc_root}/{pid}/cwd")
-    except OSError:
-        return os.path.realpath(requested or "/")
+    fallback = os.path.realpath(requested or "/")
+    for path in (f"{proc_root}/{pid}/cwd", fallback):
+        try:
+            fd = os.open(path, _DIR_OPEN_FLAGS)
+        except OSError:
+            continue
+        try:
+            return fd, os.readlink(f"/proc/self/fd/{fd}")
+        except OSError:
+            os.close(fd)
+    return None, fallback
 
 
 class _DeadlineSocketIO(socket.SocketIO):
@@ -428,14 +441,28 @@ class AsudoDaemon:
             send_message(conn, {"type": "error", "message": "Caller is not in an admin group", "code": 1})
             return
 
-        op = req.get("op", "exec")
         requested_cwd = req.get("cwd") if isinstance(req.get("cwd"), str) else "/"
         try:
-            cwd = resolve_effective_cwd(creds.pid, requested_cwd)
+            cwd_fd, cwd = resolve_effective_cwd(creds.pid, requested_cwd)
         except ValueError as exc:
             send_message(conn, {"type": "error", "message": f"Invalid working directory: {exc}", "code": 2})
             return
+        try:
+            self._handle_request(conn, creds, req, stream, cwd_fd, cwd)
+        finally:
+            if cwd_fd is not None:
+                os.close(cwd_fd)
 
+    def _handle_request(
+        self,
+        conn: socket.socket,
+        creds: PeerCreds,
+        req: dict[str, Any],
+        stream: io.BufferedReader,
+        cwd_fd: int | None,
+        cwd: str,
+    ) -> None:
+        op = req.get("op", "exec")
         try:
             scope = self._resolve_scope(creds, cwd)
         except Exception as exc:
@@ -477,15 +504,18 @@ class AsudoDaemon:
         if not argv[0]:
             send_message(conn, {"type": "error", "message": "Command executable cannot be empty", "code": 2})
             return
+        if any("\x00" in a for a in argv):
+            # exec would reject it only after approval; never prompt for an unrunnable command.
+            send_message(conn, {"type": "error", "message": "argv must not contain NUL bytes", "code": 2})
+            return
 
-        if not os.path.isdir(cwd):
+        if cwd_fd is None:
             send_message(conn, {"type": "error", "message": f"Working directory does not exist: {cwd}", "code": 2})
             return
 
         reason = req.get("reason") if isinstance(req.get("reason"), str) else ""
+        # Only --once comes from the client; lease duration is always the daemon's own.
         once = bool(req.get("once", False))
-        raw_ttl = req.get("ttl")
-        ttl_override = int(raw_ttl) if isinstance(raw_ttl, int) and raw_ttl > 0 else None
         client_env = req.get("env") if isinstance(req.get("env"), dict) else {}
 
         stdin_eof = bool(req.get("stdin_eof", False))
@@ -504,7 +534,7 @@ class AsudoDaemon:
         stdin_preview = build_stdin_preview(prefetched_stdin, stdin_eof)
         cmd_display = format_command(argv)
         grant_scope = format_grant_scope(
-            None if once else self.leases.effective_ttl(ttl_override),
+            None if once else self.leases.ttl,
             self.leases.max_ttl,
         )
 
@@ -550,7 +580,7 @@ class AsudoDaemon:
                     return
 
                 if not once:
-                    lease_remaining = self.leases.grant(scope.key, scope.label, ttl_override=ttl_override)
+                    lease_remaining = self.leases.grant(scope.key, scope.label)
 
         if cached:
             self.notifier.notify_cached_exec(
@@ -589,7 +619,9 @@ class AsudoDaemon:
         try:
             exit_code = run_command_streaming(
                 argv=argv,
-                cwd=cwd,
+                # Runs in the pinned directory inode itself: the child chdirs through its
+                # inherited copy of cwd_fd before exec, never re-resolving the displayed path.
+                cwd=f"/proc/self/fd/{cwd_fd}",
                 env=env,
                 send_fn=lambda m: send_message(conn, m),
                 recv_fn=lambda: recv_message(stream),
