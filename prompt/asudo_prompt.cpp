@@ -9,6 +9,7 @@
 #include <LayerShellQt/Window>
 
 #include <QApplication>
+#include <QClipboard>
 #include <QColor>
 #include <QEvent>
 #include <QFontDatabase>
@@ -18,6 +19,7 @@
 #include <QJsonDocument>
 #include <QJsonObject>
 #include <QKeyEvent>
+#include <QKeySequence>
 #include <QLabel>
 #include <QLineEdit>
 #include <QPainter>
@@ -29,6 +31,7 @@
 #include <QVBoxLayout>
 #include <QWidget>
 
+#include <algorithm>
 #include <cerrno>
 #include <cmath>
 #include <cstdio>
@@ -350,6 +353,171 @@ private:
     QTimer m_animTimer;
 };
 
+// Password field that keeps the secret in its own fixed buffer and scrubs it. The
+// QLineEdit underneath only ever holds filler characters, so its text, undo history
+// and editing buffers never contain a copy of the password. The buffer holds whole
+// code points, one per filler character, so cursor and selection positions in the
+// control index it directly and edits never split a surrogate pair.
+class SecureLineEdit : public QLineEdit {
+public:
+    static constexpr int kMaxLen = 512;
+
+    explicit SecureLineEdit(QWidget *parent) : QLineEdit(parent) {
+        setEchoMode(QLineEdit::Password);
+        setContextMenuPolicy(Qt::NoContextMenu);
+        setAcceptDrops(false);
+        setAttribute(Qt::WA_InputMethodEnabled, false);
+        // A user edit that reached the control bypassed the secret buffer: drop everything.
+        connect(this, &QLineEdit::textEdited, this, [this]() { wipe(); });
+    }
+
+    ~SecureLineEdit() override { explicit_bzero(m_buf, sizeof(m_buf)); }
+
+    bool hasSecret() const { return m_len > 0; }
+
+    // Returns the secret and wipes the field. The caller must scrub the returned copy.
+    QString takeSecret() {
+        QString secret;
+        secret.reserve(m_len * 2);  // appends below never reallocate and leave a stale copy
+        for (int i = 0; i < m_len; ++i) {
+            const char32_t cp = m_buf[i];
+            if (QChar::requiresSurrogates(cp)) {
+                secret.append(QChar(QChar::highSurrogate(cp)));
+                secret.append(QChar(QChar::lowSurrogate(cp)));
+            } else {
+                secret.append(QChar(static_cast<char16_t>(cp)));
+            }
+        }
+        wipe();
+        return secret;
+    }
+
+    void wipe() {
+        explicit_bzero(m_buf, sizeof(m_buf));
+        m_len = 0;
+        QLineEdit::setText(QString());
+    }
+
+protected:
+    void keyPressEvent(QKeyEvent *ev) override {
+        if (ev->key() == Qt::Key_Return || ev->key() == Qt::Key_Enter || isNavigation(ev)) {
+            QLineEdit::keyPressEvent(ev);
+            return;
+        }
+        ev->accept();
+        int start = cursorPosition();
+        int end = start;
+        if (hasSelectedText()) {
+            start = selectionStart();
+            end = selectionEnd();
+        }
+        if (ev->matches(QKeySequence::DeleteStartOfWord)) {
+            replaceRange(0, end, {});
+        } else if (ev->matches(QKeySequence::DeleteEndOfWord) || ev->matches(QKeySequence::DeleteEndOfLine)) {
+            replaceRange(start, m_len, {});
+        } else if (ev->matches(QKeySequence::DeleteCompleteLine)) {
+            replaceRange(0, m_len, {});
+        } else if (ev->matches(QKeySequence::Paste)) {
+            QString pasted = QGuiApplication::clipboard()->text();
+            replaceRange(start, end, pasted);
+            scrub(pasted);
+        } else if (ev->key() == Qt::Key_Backspace) {
+            replaceRange(start == end ? start - 1 : start, end, {});
+        } else if (ev->key() == Qt::Key_Delete) {
+            replaceRange(start, start == end ? end + 1 : end, {});
+        } else {
+            QString typed = ev->text();
+            const bool ctrl = ev->modifiers() & (Qt::ControlModifier | Qt::MetaModifier);
+            const bool altGr = ev->modifiers() & Qt::AltModifier;
+            if (!typed.isEmpty() && QChar::isPrint(codePointAt(typed, 0)) && (!ctrl || altGr)) {
+                replaceRange(start, end, typed);
+            }
+            scrub(typed);
+        }
+    }
+
+    void inputMethodEvent(QInputMethodEvent *ev) override {
+        QString commit = ev->commitString();
+        if (!commit.isEmpty()) {
+            const int pos = hasSelectedText() ? selectionStart() : cursorPosition();
+            replaceRange(pos, hasSelectedText() ? selectionEnd() : pos, commit);
+        }
+        scrub(commit);
+        ev->accept();
+    }
+
+    void mouseReleaseEvent(QMouseEvent *ev) override {
+        // Middle-click pastes the primary selection straight into the control.
+        if (ev->button() == Qt::MiddleButton) {
+            ev->accept();
+            return;
+        }
+        QLineEdit::mouseReleaseEvent(ev);
+    }
+
+private:
+    static bool isNavigation(QKeyEvent *ev) {
+        static constexpr QKeySequence::StandardKey kKeys[] = {
+            QKeySequence::MoveToNextChar,      QKeySequence::MoveToPreviousChar,
+            QKeySequence::MoveToNextWord,      QKeySequence::MoveToPreviousWord,
+            QKeySequence::MoveToStartOfLine,   QKeySequence::MoveToEndOfLine,
+            QKeySequence::MoveToStartOfBlock,  QKeySequence::MoveToEndOfBlock,
+            QKeySequence::MoveToStartOfDocument, QKeySequence::MoveToEndOfDocument,
+            QKeySequence::SelectNextChar,      QKeySequence::SelectPreviousChar,
+            QKeySequence::SelectNextWord,      QKeySequence::SelectPreviousWord,
+            QKeySequence::SelectStartOfLine,   QKeySequence::SelectEndOfLine,
+            QKeySequence::SelectStartOfBlock,  QKeySequence::SelectEndOfBlock,
+            QKeySequence::SelectStartOfDocument, QKeySequence::SelectEndOfDocument,
+            QKeySequence::SelectAll,
+        };
+        return std::any_of(std::begin(kKeys), std::end(kKeys), [ev](auto k) { return ev->matches(k); });
+    }
+
+    // The code point starting at UTF-16 index i of str; a lone surrogate maps to itself.
+    static char32_t codePointAt(const QString &str, qsizetype i) {
+        const QChar c = str.at(i);
+        if (c.isHighSurrogate() && i + 1 < str.size() && str.at(i + 1).isLowSurrogate()) {
+            return QChar::surrogateToUcs4(c, str.at(i + 1));
+        }
+        return c.unicode();
+    }
+
+    // Replaces code points m_buf[start, end) with the code points of ins, in place,
+    // zeroing any vacated tail. Unpaired surrogates in ins are dropped.
+    void replaceRange(int start, int end, const QString &ins) {
+        start = std::clamp(start, 0, m_len);
+        end = std::clamp(end, start, m_len);
+        const int tail = m_len - end;
+        const int room = kMaxLen - start - tail;
+        // Count the code points to insert first, so they can be decoded straight into
+        // m_buf without a temporary copy.
+        int n = 0;
+        for (qsizetype i = 0; i < ins.size() && n < room; ++i) {
+            const char32_t cp = codePointAt(ins, i);
+            if (QChar::requiresSurrogates(cp)) ++i;
+            else if (QChar::isSurrogate(cp)) continue;
+            ++n;
+        }
+        std::memmove(m_buf + start + n, m_buf + end, static_cast<size_t>(tail) * sizeof(char32_t));
+        int pos = start;
+        for (qsizetype i = 0; i < ins.size() && pos < start + n; ++i) {
+            const char32_t cp = codePointAt(ins, i);
+            if (QChar::requiresSurrogates(cp)) ++i;
+            else if (QChar::isSurrogate(cp)) continue;
+            m_buf[pos++] = cp;
+        }
+        const int newLen = start + n + tail;
+        if (newLen < m_len) explicit_bzero(m_buf + newLen, static_cast<size_t>(m_len - newLen) * sizeof(char32_t));
+        m_len = newLen;
+        // setText also resets the control's undo history.
+        QLineEdit::setText(QString(m_len, QLatin1Char('*')));
+        setCursorPosition(start + n);
+    }
+
+    char32_t m_buf[kMaxLen] = {};
+    int m_len = 0;
+};
+
 class PromptHud : public QWidget {
 public:
     PromptHud(const QString &threadTitle,
@@ -572,8 +740,7 @@ public:
         authLayout->setContentsMargins(10, 0, 7, 0);
         authLayout->setSpacing(8);
 
-        m_pwEdit = new QLineEdit(m_authBox);
-        m_pwEdit->setEchoMode(QLineEdit::Password);
+        m_pwEdit = new SecureLineEdit(m_authBox);
         m_pwEdit->setPlaceholderText(QStringLiteral("Password"));
         m_pwEdit->setFrame(false);
         m_pwEdit->setStyleSheet(QStringLiteral(
@@ -628,11 +795,9 @@ public:
 
         connect(m_pwEdit, &QLineEdit::returnPressed, this, [this]() {
             if (m_done) return;
-            QString pw = m_pwEdit->text();
-            if (pw.isEmpty()) return;
+            if (!m_pwEdit->hasSecret()) return;
             m_pwEdit->setEnabled(false);
-            // Clearing first drops the edit's reference, so scrubbing pw zeroes the only copy.
-            m_pwEdit->clear();
+            QString pw = m_pwEdit->takeSecret();
             emitPassword(pw);
         });
 
@@ -648,7 +813,7 @@ public:
         if (state == QStringLiteral("matched") || state == QStringLiteral("close")) {
             // Disappearing immediately is the confirmation
             m_done = true;
-            m_pwEdit->clear();
+            m_pwEdit->wipe();
             qApp->quit();
             return;
         }
@@ -680,7 +845,7 @@ public:
             return;
         }
         if (state == QStringLiteral("pw_failed")) {
-            m_pwEdit->clear();
+            m_pwEdit->wipe();
             m_pwEdit->setEnabled(true);
             m_pwEdit->setFocus();
             applyAuthBoxStyle(m_borderError);
@@ -702,7 +867,7 @@ public:
     void cancelAndQuit() {
         if (m_done) return;
         m_done = true;
-        m_pwEdit->clear();
+        m_pwEdit->wipe();
         QJsonObject msg;
         msg[QStringLiteral("type")] = QStringLiteral("cancel");
         emitJson(msg);
@@ -756,7 +921,7 @@ private:
     QWidget *m_shakeWrap = nullptr;
     QHBoxLayout *m_shakeLayout = nullptr;
     QFrame *m_authBox = nullptr;
-    QLineEdit *m_pwEdit = nullptr;
+    SecureLineEdit *m_pwEdit = nullptr;
     FingerprintWidget *m_fpWidget = nullptr;
     QTimer m_shakeTimer;
     QTimer m_hintTimer;
@@ -766,9 +931,14 @@ private:
 
 int main(int argc, char **argv) {
     // Keep the typed password out of core dumps and away from same-uid ptrace/proc/<pid>/mem.
-    ::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0);
+    // Fail closed: never take a password without both protections in place.
+    if (::prctl(PR_SET_DUMPABLE, 0, 0, 0, 0) != 0) {
+        return 1;
+    }
     const struct rlimit noCore = {0, 0};
-    ::setrlimit(RLIMIT_CORE, &noCore);
+    if (::setrlimit(RLIMIT_CORE, &noCore) != 0) {
+        return 1;
+    }
 
     std::string initLine;
     if (!std::getline(std::cin, initLine)) {
