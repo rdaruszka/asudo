@@ -34,6 +34,10 @@ echo "Installing Polkit policy..."
 install -d -m 0755 /usr/share/polkit-1/actions
 install -m 0644 "${ROOT_DIR}/polkit/local.asudo.policy" /usr/share/polkit-1/actions/local.asudo.policy
 
+echo "Installing PAM service..."
+install -d -m 0755 /etc/pam.d
+install -m 0644 "${ROOT_DIR}/pam/asudo" /etc/pam.d/asudo
+
 echo "Installing systemd socket and service..."
 install -m 0644 "${ROOT_DIR}/systemd/asudo.socket" /etc/systemd/system/asudo.socket
 install -m 0644 "${ROOT_DIR}/systemd/asudo.service" /etc/systemd/system/asudo.service

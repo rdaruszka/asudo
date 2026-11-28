@@ -1,0 +1,22 @@
+#%PAM-1.0
+#
+# asudo: password-only verification for the asudo HUD.
+# asudo answers exactly one hidden password prompt; any module that asks
+# for echoed input (OTP, username, "press Enter") makes authentication fail.
+# Fingerprint auth is handled separately by asudo-fprint, not through PAM.
+#
+# pam_faillock enforces the system lockout policy (/etc/security/faillock.conf):
+# a locked account is refused before the password is checked, failures are
+# recorded and a success resets the tally. pam_unix is the only factor: when
+# pam_faillock.so is not installed its lines are skipped (module_unknown=ignore),
+# and a pam_unix failure still dies at the authfail line. pam_permit only runs
+# after pam_unix succeeded, to set the stack status after the jump.
+
+-auth     [success=ok module_unknown=ignore default=die]  pam_faillock.so preauth
+auth      [success=1 default=bad]                         pam_unix.so
+-auth     [default=die]                                   pam_faillock.so authfail
+-auth     [success=ok module_unknown=ignore default=bad]  pam_faillock.so authsucc
+auth      required                                        pam_permit.so
+account   required                                        pam_unix.so
+password  required                                        pam_deny.so
+session   required                                        pam_deny.so

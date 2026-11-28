@@ -898,6 +898,7 @@ class TestPromptLaunchWithVerifiedSocket(_Base):
             password_verifier=lambda u, pw: pw == "correct",
             env_finder=lambda uid, pid: self.find_env(pid),
             fprint_checker=lambda u: False,
+            session_checker=lambda uid, pid: True,
         )
 
     def _prompt_that_must_not_run(self) -> str:

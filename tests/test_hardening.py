@@ -15,7 +15,7 @@ import unittest
 REPO = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 BUILD = os.path.join(REPO, "build")
 PROMPT_SRC = os.path.join(REPO, "prompt", "asudo_prompt.cpp")
-QT_PKGS = ["Qt6Widgets", "Qt6Gui", "Qt6Core"]
+QT_PKGS = ["Qt6Widgets", "Qt6Gui", "Qt6Core", "wayland-client"]
 
 
 def _fresh_binary(name: str, *sources: str) -> str | None:

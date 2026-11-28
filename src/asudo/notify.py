@@ -51,11 +51,9 @@ class DesktopNotifier:
             "DBUS_SESSION_BUS_ADDRESS": f"unix:path={bus_path}",
         }
 
-        def _drop_privs() -> None:
-            if os.geteuid() == 0:
-                os.setgid(gid)
-                os.setgroups([gid])
-                os.setuid(uid)
+        drop_privs: dict[str, object] = {}
+        if os.geteuid() == 0:
+            drop_privs = {"user": uid, "group": gid, "extra_groups": [gid]}
 
         try:
             subprocess.Popen(
@@ -71,8 +69,8 @@ class DesktopNotifier:
                 stdin=subprocess.DEVNULL,
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                preexec_fn=_drop_privs,
                 start_new_session=True,
+                **drop_privs,
             )
         except Exception:
             pass
